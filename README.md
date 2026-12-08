@@ -1,50 +1,68 @@
 # Dynamic Bottle Liquids SE
 
-Dynamic Bottle Liquids SE animates liquid inside Skyrim Special Edition bottles. Tilt or shake a supported bottle to see the liquid shift, form waves and carry bubbles to the surface.
+Dynamic Bottle Liquids SE animates liquid in supported Skyrim Special Edition bottles. Move or tilt a bottle to see the liquid shift, form waves, and carry bubbles to the surface. The simulation also runs when rotating a supported bottle in the inventory preview.
 
-**Version 1.1.0** supports the Steam runtimes 1.5.97, 1.6.1170 and 1.7.104.
+[Download Dynamic Bottle Liquids SE and its compatibility patches on Nexus Mods](https://www.nexusmods.com/games/skyrimspecialedition/mods/199666?tab=files).
 
-**[Download the mod and compatibility patches on Nexus Mods](https://www.nexusmods.com/games/skyrimspecialedition/mods/199666)**
+## Installation
 
-Install the runtime with the matching SKSE and Address Library. Install compatibility patches after DBL and the bottle replacers they target.
+Version **1.2.1** uses one Steam DLL with the matching SKSE and Address Library for your game version.
 
-The 1.1.0 core includes the vanilla bottle meshes based on Assorted Mesh Fixes. For vanilla bottles, leave **General Potion Replacers** on **Skip**. If you use RUSTIC ANIMATED POTIONS and POISONS, select it directly on that page.
+| Steam Skyrim SE | SKSE |
+| --- | --- |
+| 1.5.97 | 2.0.20 |
+| 1.6.640 | 2.2.3 |
+| 1.6.1170 | 2.2.6 |
+| 1.7.104 | 2.3.1 |
 
-For Unified Potions PBR, XMead PBR Clear, or Destrier Wine PBR, rerun PG Patcher after installing the DBL patch. Give the DBL meshes priority among PG Patcher's inputs, then let the generated output overwrite the DBL patch.
+Install the core and replace older DBL cores and shader overrides in your mod manager. The plugin is `SKSE/Plugins/DynamicBottleLiquidsSE.dll`. Move custom JSON layers from the old core’s `profiles.d` folder to `SKSE/Plugins/DynamicBottleLiquidsSE/profiles.d/`.
 
-## What's new in 1.1.0
+Install the compatibility patches after the core and the bottle replacers they target. The 1.2 compatibility installer works with 1.2.1. The core contains Assorted Mesh Fixes-based vanilla bottles. Leave **General Potion Replacers** on **Skip** for vanilla, or select **RUSTIC ANIMATED POTIONS and POISONS** when using that replacer.
 
-- Reduced shadow and caustic preparation when the native renderer can verify which lights reach a bottle.
-- Refitted liquid cavities across supported bottle replacers, including TMD Winery, XMead, and ElSopa.
-- Corrected ElSopa and Xtudo no-emission variants and added moving liquid to the Zerofrost models for Esbern's Potion, Sleeping Tree Sap, and Soul Husk Extract.
+For Unified Potions PBR, XMead PBR Clear, or Destrier Wine PBR, rerun PG Patcher after installing the DBL patch. Give the DBL meshes priority among PG Patcher’s inputs, then let the generated output overwrite the DBL patch.
 
-With Light Placer and CS Light or another configuration pack, choose **Emission** for ElSopa or Medieval Potions and **Original glow only** for Skyking. RUSTIC retains its original animated glow. Light placement depends on the enabled rules and the winning models.
+With Light Placer and a matching rules pack, select **Emission** for ElSopa or Medieval Potions and **Original glow only** for Skyking. RUSTIC and ElSopa Animated retain their original animated glow. Light placement follows the installed rules and winning models.
 
-## Shader compatibility
+## Changes in 1.2.1
 
-Reverse-Z detection was verified with Open Shaders 2.23.1 on Skyrim 1.6.1170 with InverseZ enabled.
+- Restores visible bottle liquid with Theo’s Render Pipeline 0.7.7 and Community Shaders by drawing the liquid before the world frame enters post-processing.
+- Fixes candle-driven flicker on affected Medieval Spirits glass with Light Limit Fix enabled.
+- Restores fireplace lighting on mead by using Skyrim’s point-light shadow maps when Community Shaders’ Local Light Shadows option is disabled.
 
-## Optional performance overlay
+## Changes in 1.2.0
 
-Install [SKSE Menu Framework 3](https://www.nexusmods.com/skyrimspecialedition/mods/120352) to enable the overlay. Ctrl+F8 toggles the compact CPU/GPU display. Open **Dynamic Bottle Liquids SE / Performance** in the framework panel for detailed timings and shortcut settings. Select the shortcut button and press your preferred key combination. Press Esc to cancel. Measurements run while a DBL view is visible. The plugin writes `Dynamic Bottle Liquids SE.log` in the Skyrim Special Edition SKSE log folder.
+- Adds moving liquid, glass, and supported refraction to inventory previews.
+- Resolves world bottle draws before supported DLSS and FSR 3.1 upscaling passes. Uses the active viewport and draws bottles before smoke when the renderer exposes a compatible soft-particle pass.
+- Improves bottle shadows, glass detail, and response to room lighting across supported Community Shaders, Bottled Shaders, Open Shaders, ENB, and ReShade setups.
+- Updates the compatibility installer with revised wine and potion profiles, Vergis Open Bar lighting, and the Zerofrost Repaired White Phial fix.
 
-## Rendering performance
+## Optional settings and performance display
 
-All supported bottles, including compatibility patches, use half as many cavity trace steps as the original renderer at each distance. In one in-game test with 95 tracked bottles, the compact overlay measured 0.782 ms of CPU time and 1.733 ms of GPU time per frame for DBL. Bottle draws accounted for 1.574 ms and preparation for 0.159 ms. These averages cover 525 GPU samples in that scene.
+Install [SKSE Menu Framework 3](https://www.nexusmods.com/skyrimspecialedition/mods/120352) to use the in-game settings. Hold a supported bottle to select it in **Dynamic Bottle Liquids SE / Visual tuning**. Use **Dynamic Bottle Liquids SE / Performance** for detailed timings and shortcut settings. Ctrl+F8 toggles the compact display by default.
 
-## Building the runtime
+The plugin writes `Dynamic Bottle Liquids SE.log` in the Skyrim Special Edition SKSE log folder.
 
-[Download the 1.1.0 source package from GitHub Releases](https://github.com/103Sakamoto/Dynamic-Bottle-Liquids-SE/releases/tag/v1.1.0).
+### Open Shaders point-light receivers
 
-Use 64-bit MSVC with C++23, CMake 3.25 or newer, Git, and vcpkg. Configure with the vcpkg toolchain and build the Release configuration.
+Generate the optional point-light receiver overlay from the active, unmodified Open Shaders `Lighting.hlsl`.
+
+~~~powershell
+python package_open_shaders_225.py path/to/Lighting.hlsl DBL-Open-Shaders-Receiver.zip
+~~~
+
+Give the generated mod priority over Open Shaders. Regenerate the overlay after changes to the source shader, and disable the overlay when switching shader frameworks. DBL validates the winning shader’s bindings before using its receiver.
+
+## Build and test
+
+Use 64-bit MSVC with C++23, CMake 3.25 or newer, vcpkg, and 64-bit Python on Windows. Run these commands from the source directory.
 
 ~~~powershell
 cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
 cmake --build build --config Release
-python compile_shaders.py
+ctest --test-dir build -C Release --output-on-failure
 ~~~
 
-The SKSE DLL keeps the filename SkyrimBottlePrototype.dll for compatibility with the installed mod. The Nexus download supplies the bottle assets, profiles and installer.
+CTest runs the CPU regressions and Direct3D 11 WARP checks, and builds the production shaders into `build/shaders/`. To compile just the shaders, run `python compile_shaders.py`. Use `-DBUILD_TESTING=OFF` for a DLL-only CMake build. The DLL is written to `build/Release/` with the Visual Studio generator. Use the matching mesh and profile assets from the core archive when testing a source build.
 
 ## License
 

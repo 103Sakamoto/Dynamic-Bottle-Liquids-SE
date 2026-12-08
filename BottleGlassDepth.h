@@ -4,9 +4,9 @@
 #include <string_view>
 #pragma comment(lib,"dxguid.lib")
 
-enum class BottledDepthSource { None, NamedResource, NamedView, ExplicitOverride };
+enum class BottledDepthSource { None, NamedResource, NamedView };
 
-inline BottledDepthSource IdentifyBottledDepth(ID3D11DepthStencilView& view,bool explicitOverride){
+inline BottledDepthSource IdentifyBottledDepth(ID3D11DepthStencilView& view){
     D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
     view.GetDesc(&desc);
     if(desc.Format!=DXGI_FORMAT_D32_FLOAT_S8X24_UINT||desc.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D||
@@ -37,7 +37,7 @@ inline BottledDepthSource IdentifyBottledDepth(ID3D11DepthStencilView& view,bool
     if(namedDepth(resource.Get(),false))return BottledDepthSource::NamedResource;
     // The engine can rename the texture to kMAIN while Bottled retains its DSV name.
     if(namedDepth(&view,true))return BottledDepthSource::NamedView;
-    return explicitOverride?BottledDepthSource::ExplicitOverride:BottledDepthSource::None;
+    return BottledDepthSource::None;
 }
 
 inline bool IsNearDepthComparison(D3D11_COMPARISON_FUNC comparison)

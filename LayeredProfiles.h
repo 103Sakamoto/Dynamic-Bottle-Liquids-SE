@@ -4,12 +4,26 @@
 #include <fstream>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace dblconfig {
+struct LiquidCoverage {
+    float alphaOverride;
+    bool explicitCoverage;
+};
+
+inline LiquidCoverage ReadLiquidCoverage(const nlohmann::json& profile, bool fixedNativeCoverage){
+    const float opacity=profile.value("liquid_opacity",0.f);
+    if(!std::isfinite(opacity)||opacity<0.f||opacity>1.f)throw std::runtime_error("Invalid liquid opacity");
+    const bool explicitCoverage=profile.value("fixed_liquid_opacity",false);
+    const bool overrideAlpha=explicitCoverage||fixedNativeCoverage||opacity==1.f;
+    return {overrideAlpha?opacity:0.f,explicitCoverage};
+}
+
 struct ProfileDocuments {
     nlohmann::json values=nlohmann::json::array();
     std::map<std::string,std::filesystem::path> source;

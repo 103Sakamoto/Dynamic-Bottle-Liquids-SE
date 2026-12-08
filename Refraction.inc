@@ -23,7 +23,7 @@ struct SceneSnapshot {
             // A later bottle may be the first one requesting downsampled color.
             // SharedBlur independently gates actual mip work to once per source/frame.
             ComPtr<ID3D11Resource> resource;rt->GetResource(&resource);ComPtr<ID3D11Texture2D> texture;
-            if(SUCCEEDED(resource.As(&texture)))blur.build(ctx,colorView.Get(),sampledDepth(),texture.Get(),width,height,camera);
+            if(SUCCEEDED(resource.As(&texture)))blur.build(ctx,colorView.Get(),sampledDepth(),texture.Get(),width,height,sharedArea,camera);
             info=sharedInfo;area=sharedArea;return true;
         }
         sharedFrame=~0ull;
@@ -50,7 +50,8 @@ struct SceneSnapshot {
     }
     bool usingNativeDepth=false;
     UINT width{},height{};DXGI_FORMAT colorFormat{},depthFormat{};
-    bool capture(ID3D11DeviceContext* ctx,V4& info,V4& viewport,bool immutableDepth=false,bool skipBlur=false,const RefractionCamera* camera=nullptr,bool reverseTarget=false) {
+    bool capture(ID3D11DeviceContext* ctx,V4& info,V4& viewport,bool immutableDepth=false,bool skipBlur=false,
+                 const RefractionCamera* camera=nullptr,std::optional<bool> reverseTarget=std::nullopt,bool scaledForward=false) {
         info={};ComPtr<ID3D11RenderTargetView> rt;ComPtr<ID3D11DepthStencilView> ds;
         ctx->OMGetRenderTargets(1,&rt,&ds);if(!rt||!ds){status="missing color or depth target";return false;}
         D3D11_RENDER_TARGET_VIEW_DESC rv{};rt->GetDesc(&rv);
@@ -68,8 +69,9 @@ struct SceneSnapshot {
         if(cd.SampleDesc.Count!=1||dd.SampleDesc.Count!=1||cd.ArraySize!=1||dd.ArraySize!=1||cd.MipLevels!=1||dd.MipLevels!=1||cd.Width!=dd.Width||cd.Height!=dd.Height){status=std::format("textures color={}x{} format={} samples={} array={} mips={}; depth={}x{} format={} samples={} array={} mips={}",cd.Width,cd.Height,int(cd.Format),cd.SampleDesc.Count,cd.ArraySize,cd.MipLevels,dd.Width,dd.Height,int(dd.Format),dd.SampleDesc.Count,dd.ArraySize,dd.MipLevels);return false;}
         UINT count=1;D3D11_VIEWPORT vp{};ctx->RSGetViewports(&count,&vp);
         // Skyrim uses MaxDepth=0.999998. SV_Position.z and sampled scene depth
-        // already share the viewport mapping; only reject invalid/reversed ranges.
-        if(count!=1||!std::isfinite(vp.MinDepth)||!std::isfinite(vp.MaxDepth)||vp.MinDepth<0||vp.MaxDepth>1||vp.MaxDepth<=vp.MinDepth){status=std::format("viewport count={} x={} y={} width={} height={} depth=[{},{}]",count,vp.TopLeftX,vp.TopLeftY,vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth);return false;}
+        // already share the viewport mapping. Accept a render-sized viewport
+        // inside a display-sized backing texture.
+        if(count!=1||!ViewportFitsTexture(vp,cd.Width,cd.Height)){status=std::format("viewport count={} x={} y={} width={} height={} depth=[{},{}]",count,vp.TopLeftX,vp.TopLeftY,vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth);return false;}
         ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
         if(width!=cd.Width||height!=cd.Height||colorFormat!=rv.Format||depthFormat!=df){
             color.Reset();colorView.Reset();depth.Reset();depthView.Reset();
@@ -101,14 +103,136 @@ struct SceneSnapshot {
             }
             usingNativeDepth=bool(nativeDepthView);
         }
+        viewport=ViewportArea(vp);
+        // The verified pre-upscale forward shader clamps every scene-color tap
+        // to this viewport. Other consumers retain their full scene capture.
+        const auto texels=SceneViewportBuffer::texels(viewport);
+        const bool copyViewport=scaledForward&&!camera&&cd.Format==rv.Format&&
+            (rv.Format==DXGI_FORMAT_R11G11B10_FLOAT||rv.Format==DXGI_FORMAT_R16G16B16A16_FLOAT)&&
+            texels[0]>=0&&texels[1]>=0&&texels[2]>=texels[0]&&texels[3]>=texels[1]&&
+            unsigned(texels[2])<width&&unsigned(texels[3])<height&&
+            4ull*(texels[2]-texels[0]+1)*(texels[3]-texels[1]+1)<=3ull*width*height;
         {dblui::GPUCost timing(ctx,dblui::GPUStage::Prepare);
-        ctx->CopyResource(color.Get(),ct.Get());
+        if(copyViewport){
+            const D3D11_BOX region{UINT(texels[0]),UINT(texels[1]),0,UINT(texels[2]+1),UINT(texels[3]+1),1};
+            ctx->CopySubresourceRegion(color.Get(),0,region.left,region.top,0,ct.Get(),0,&region);
+            static bool reported=false;
+            if(!reported){reported=true;SKSE::log::info("[DBL-refraction-viewport] Copied color {}x{} in {}x{}",
+                region.right-region.left,region.bottom-region.top,width,height);}
+        }else ctx->CopyResource(color.Get(),ct.Get());
         ++captures;
         if(!usingNativeDepth)ctx->CopyResource(depth.Get(),dt.Get());}
-        blur.reverse=reverseTarget||reverseDepth(ctx);
-        if(!skipBlur)blur.build(ctx,colorView.Get(),sampledDepth(),ct.Get(),width,height,camera);
-        status="active";info={(blur.reverse?2.f:1.f)+(camera?2.f:0.f),float(width),float(height),4};viewport={vp.TopLeftX,vp.TopLeftY,vp.Width,vp.Height};return true;
+        // A replay knows the depth order at capture. The live state at the
+        // post-processing stage may belong to a fullscreen or volumetric pass.
+        blur.reverse=reverseTarget?*reverseTarget:reverseDepth(ctx);
+        if(!skipBlur)blur.build(ctx,colorView.Get(),sampledDepth(),ct.Get(),width,height,viewport,camera,copyViewport);
+        status="active";info={(blur.reverse?2.f:1.f)+(camera?2.f:0.f),float(width),float(height),4};return true;
     }
     ID3D11ShaderResourceView* sampledDepth()const{return usingNativeDepth?nativeDepthView.Get():depthView.Get();}
 } sceneSnapshot;
 SceneSnapshot nativeGlassSnapshot;
+
+// The menu preview is cleared before the bottle draw. Take the finished game
+// image when Inventory3DManager starts drawing, before it can contain the model.
+struct InventoryScene {
+    ComPtr<ID3D11Texture2D> color;
+    ComPtr<ID3D11ShaderResourceView> view;
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_TEXTURE2D_DESC description{};
+    UINT mipLevels=1;
+    uint64_t capturedFrame=~0ull;
+
+    static bool MatchingEncoding(DXGI_FORMAT a,DXGI_FORMAT b){
+        return a==b||
+               (a==DXGI_FORMAT_B8G8R8A8_UNORM&&b==DXGI_FORMAT_R8G8B8A8_UNORM)||
+               (a==DXGI_FORMAT_R8G8B8A8_UNORM&&b==DXGI_FORMAT_B8G8R8A8_UNORM)||
+               (a==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB&&b==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)||
+               (a==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB&&b==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    }
+
+    void Capture(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* framebuffer,ID3D11Resource* framebufferResource,
+                 uint64_t currentFrame,ID3D11RenderTargetView* preview=nullptr){
+        if(!framebuffer||!framebufferResource||(!preview&&capturedFrame==currentFrame))return;
+        ComPtr<ID3D11Resource> source;
+        framebuffer->GetResource(&source);
+        // HDR compositors can redirect only the framebuffer's RTV to their cleared UI layer.
+        if(source.Get()!=framebufferResource)return;
+        D3D11_RENDER_TARGET_VIEW_DESC sourceView{};
+        framebuffer->GetDesc(&sourceView);
+        if(sourceView.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||sourceView.Texture2D.MipSlice)return;
+
+        ComPtr<ID3D11RenderTargetView> bound;
+        ctx->OMGetRenderTargets(1,&bound,nullptr);
+        if(!bound)return;
+        ComPtr<ID3D11Resource> output;
+        bound->GetResource(&output);
+        if(preview?(bound.Get()!=preview||source==output):source!=output)return;
+
+        D3D11_RENDER_TARGET_VIEW_DESC outputView{};
+        bound->GetDesc(&outputView);
+        if(outputView.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||outputView.Texture2D.MipSlice||
+           !MatchingEncoding(sourceView.Format,outputView.Format))return;
+        ComPtr<ID3D11Texture2D> texture;
+        if(FAILED(source.As(&texture)))return;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if(desc.SampleDesc.Count!=1||desc.ArraySize!=1||desc.MipLevels!=1)return;
+        desc.Format=sourceView.Format;
+        if(!view||description.Width!=desc.Width||description.Height!=desc.Height||description.Format!=desc.Format){
+            ComPtr<ID3D11Device> device;
+            ctx->GetDevice(&device);
+            desc.Usage=D3D11_USAGE_DEFAULT;
+            desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            desc.MiscFlags=desc.CPUAccessFlags=0;
+            UINT support{};
+            if(SUCCEEDED(device->CheckFormatSupport(desc.Format,&support))&&(support&D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)){
+                desc.MipLevels=0;
+                desc.BindFlags|=D3D11_BIND_RENDER_TARGET;
+                desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            }
+            ComPtr<ID3D11Texture2D> copy;
+            ComPtr<ID3D11ShaderResourceView> input;
+            check(device->CreateTexture2D(&desc,nullptr,&copy));
+            check(device->CreateShaderResourceView(copy.Get(),nullptr,&input));
+            if(!sampler){
+                D3D11_SAMPLER_DESC filter{};
+                filter.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+                filter.AddressU=filter.AddressV=filter.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+                filter.MaxLOD=D3D11_FLOAT32_MAX;
+                check(device->CreateSamplerState(&filter,&sampler));
+            }
+            color=std::move(copy);
+            view=std::move(input);
+            description=desc;
+            D3D11_TEXTURE2D_DESC allocated{};
+            color->GetDesc(&allocated);
+            mipLevels=allocated.MipLevels;
+        }
+        ctx->CopySubresourceRegion(color.Get(),0,0,0,0,texture.Get(),0,nullptr);
+        if(mipLevels>1)ctx->GenerateMips(view.Get());
+        capturedFrame=currentFrame;
+    }
+
+    bool Bindable(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* target, uint64_t currentFrame, V4& refraction, V4& area)const{
+        if(capturedFrame!=currentFrame||!target||!view)return false;
+        D3D11_RENDER_TARGET_VIEW_DESC output{};
+        target->GetDesc(&output);
+        // A different color format can mean the preview and the backbuffer
+        // are on opposite sides of the framework's display transform.
+        if(!MatchingEncoding(description.Format,output.Format)||output.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||output.Texture2D.MipSlice)return false;
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> texture;
+        target->GetResource(&resource);
+        if(FAILED(resource.As(&texture)))return false;
+        D3D11_TEXTURE2D_DESC dest{};
+        texture->GetDesc(&dest);
+        if(dest.Width!=description.Width||dest.Height!=description.Height||dest.SampleDesc.Count!=1)return false;
+        UINT count=1;
+        D3D11_VIEWPORT viewport{};
+        ctx->RSGetViewports(&count,&viewport);
+        if(count!=1||!ViewportFitsTexture(viewport,dest.Width,dest.Height))return false;
+        area=ViewportArea(viewport);
+        refraction={5.f,float(dest.Width),float(dest.Height),3.f};
+        return true;
+    }
+} inventoryScene;

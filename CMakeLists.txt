@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
-project(DynamicBottleLiquidsSE VERSION 1.1.0 LANGUAGES CXX)
+project(DynamicBottleLiquidsSE VERSION 1.2.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
@@ -10,8 +11,17 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(minhook CONFIG REQUIRED)
 FetchContent_Declare(dbl_commonlib URL https://codeload.github.com/Zzyxz/CommonLibSSE-NG/zip/d4ee41104c391ac4e19093c97c3a76138bf6b55a SOURCE_SUBDIR extern/CommonLibSSE)
 FetchContent_MakeAvailable(dbl_commonlib)
-add_library(SkyrimBottlePrototype SHARED Plugin.cpp PerformanceUI.cpp core/Simulation.cpp)
-target_include_directories(SkyrimBottlePrototype PRIVATE core)
-target_compile_definitions(SkyrimBottlePrototype PRIVATE DBL_FRAMEWORK_UI NOMINMAX WIN32_LEAN_AND_MEAN DBL_FIXED_SETTINGS DBL_STEAM_17104 DBL_STEAM_UNIFIED)
-target_precompile_headers(SkyrimBottlePrototype PRIVATE <SKSE/Impl/PCH.h>)
-target_link_libraries(SkyrimBottlePrototype PRIVATE CommonLibSSE::CommonLibSSE nlohmann_json::nlohmann_json minhook::minhook d3d11 d3dcompiler)
+add_library(DynamicBottleLiquidsSE SHARED Plugin.cpp PerformanceUI.cpp ShaderCompatibility.cpp ReplayLightBuffers.cpp core/Simulation.cpp)
+target_include_directories(DynamicBottleLiquidsSE PRIVATE core)
+target_compile_definitions(DynamicBottleLiquidsSE PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN
+    DBL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    DBL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    DBL_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+target_precompile_headers(DynamicBottleLiquidsSE PRIVATE <SKSE/Impl/PCH.h>)
+target_link_libraries(DynamicBottleLiquidsSE PRIVATE CommonLibSSE::CommonLibSSE nlohmann_json::nlohmann_json minhook::minhook d3d11 d3dcompiler)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

@@ -1,9 +1,4 @@
 // Skyrim lighting constants; simulation uses unscaled mesh coordinates.
-// User's conditional choice: interaction stays off unless cost-neutrality is
-// established. Diagnostic builds can explicitly enable it for paired tests.
-#if !defined(DBL_ENABLE_TUNED_INTERACTION) && !defined(DBL_DISABLE_TUNED_INTERACTION)
-#define DBL_DISABLE_TUNED_INTERACTION 1
-#endif
 #ifdef DBL_VERTEX
 cbuffer NativeFog:register(b0){float4 FogParam:packoffset(c1);float4 FogNearColor:packoffset(c2);float4 FogFarColor:packoffset(c3);};
 cbuffer NativeGeometry : register(b2) { row_major float3x4 World; };
@@ -27,15 +22,10 @@ SamplerState EnvironmentSampler : register(s4);
 Texture2D<float4> NativeLiquidGlow : register(t3);
 Texture2D<float4> SurfaceBase : register(t0);
 Texture2D<float4> SurfaceNormal : register(t1);
+Texture2D<float4> InventoryGlassBase : register(t10);
 SamplerState BaseSampler : register(s0);
 SamplerState NormalSampler : register(s1);
 // Test53: reflection-only controls. Evolution weights are supplied per bottle.
-#ifndef DBL_RIPPLE_STRENGTH
-#define DBL_RIPPLE_STRENGTH 1.0
-#endif
-#ifndef DBL_RIPPLE_SIZE
-#define DBL_RIPPLE_SIZE 72.0
-#endif
 Texture2D<float4> RippleSlopes : register(t13);
 SamplerState RippleSampler : register(s13);
 Texture2D<float> SceneDepth : register(t14);
@@ -49,7 +39,7 @@ cbuffer Bottle : register(b10) {
     float4 Eye, Plane, Wave, Detail, LiquidColor, GlassColor;
     float4 Rings[16];
     float4 Bounds; // bottom, top, maximum radius, ring count
-    float4 Refraction; // enabled, target width/height, maximum glass pixel offset
+    float4 Refraction; // mode (5 for inventory), target width/height, glass pixel offset
     float4 Viewport; // origin and extent in target pixels
     float4 BubbleInfo; // active motion bubbles, maximum 64
     float4 Bubbles[64]; // local center and radius
@@ -65,10 +55,10 @@ cbuffer Bottle : register(b10) {
     float4 Appearance; // shell or native front-glass opacity, liquid-only proxy, liquid alpha override, disable liquid refraction
     float4 ViscousSurface; // meniscus deltas, liquid muddiness
     float4 AuthoredSpec; // native specular RGB times strength, exponent
-    float4 LiquidMaterial; // colorless glass, texture strength, designed surface height, flags: native UV=1, texture tint=2, unmirrored full tile=4, independent scroll=8, bulk-only texture pose=16
+    float4 LiquidMaterial; // glass flags (skip wear=1, neutral=2, clear preview=4, separate glass texture=8), texture strength, height, liquid texture flags
     float4 LiquidTextureRect; // original diffuse atlas region: minUV, maxUV
     float4 LiquidAnimation; // live native liquid UV offset.xy and scale.zw
-    float4 LiquidEffects; // emission, extra glass refraction scale, liquid scene mip, point-light scattering reduction
+    float4 LiquidEffects; // emission, extra glass refraction scale, reserved, point-light scattering reduction
     float4 LiquidIndependentAnimation; // per-geometry scroll; native UV above still restores stationary glass
     float4 LiquidTexturePlane; // smoothed bulk normal.xyz, fixed upright pivot height.w
     float4 FittingPosition; // verify fitting pose, same-bottle reflection source
@@ -82,6 +72,13 @@ cbuffer Bottle : register(b10) {
 };
 #ifndef DBL_VERTEX
 #include "CommunityLighting.hlsli"
+#include "CommunityShadows.hlsli"
+#ifndef DBL_NATIVE_GLASS
+#include "GlassSceneColor.hlsli"
+#endif
+#ifdef DBL_FORWARD
+#include "SceneViewport.hlsli"
+#endif
 #endif
 float effectWeight(int i){return EffectWeights[i/4][i%4];}
 #ifndef DBL_VERTEX
@@ -181,7 +178,7 @@ struct Vertex { float4 position : POSITION; float4 normal : NORMAL; float2 uv:TE
 static float RefractionDepthSign=1;
 float orderedSceneDepth(float z){return z*RefractionDepthSign;}
 #endif
-struct Pixel { float4 fog:COLOR1; float4 position : SV_POSITION; float3 local : TEXCOORD0; nointerpolation float3 localEye : TEXCOORD1; float3 world : TEXCOORD2; nointerpolation float3x3 basis : TEXCOORD3; float3 normal : TEXCOORD6; float2 uv:TEXCOORD7; float3 tangent:TEXCOORD8; float3 bitangent:TEXCOORD9; nointerpolation float3x3 viewBasis:TEXCOORD10; nointerpolation float4 clipOrigin:TEXCOORD13; nointerpolation float4 clipX:TEXCOORD14; nointerpolation float4 clipY:TEXCOORD15; nointerpolation float4 clipZ:TEXCOORD16; };
+struct Pixel { float4 fog:COLOR1; float4 position : SV_POSITION; float3 local : TEXCOORD0; nointerpolation float3 localEye : TEXCOORD1; float3 world : TEXCOORD2; nointerpolation float3x3 basis : TEXCOORD3; float3 normal : TEXCOORD6; float2 uv:TEXCOORD7; float3 tangent:TEXCOORD8; float3 bitangent:TEXCOORD9; nointerpolation float3x3 viewBasis:TEXCOORD10; nointerpolation float4 clipOrigin:TEXCOORD13; nointerpolation float4 clipX:TEXCOORD14; nointerpolation float4 clipY:TEXCOORD15; nointerpolation float4 clipZ:TEXCOORD16; float4 sceneFog:COLOR2; nointerpolation float fogFade:TEXCOORD17; };
 #ifdef DBL_VERTEX
 Pixel VSMain(Vertex v) {
     Pixel o; o.local=v.position.xyz; o.normal=v.normal.xyz*2-1;
@@ -198,24 +195,35 @@ Pixel VSMain(Vertex v) {
     o.clipZ=mul(ViewProj,float4(World[0].z,World[1].z,World[2].z,0));
     float3 translation=float3(World[0].w,World[1].w,World[2].w);
     o.localEye=-mul(translation,basis)/max(dot(basis[0],basis[0]),1e-8);
-    float f=FogParam.y>0?min(saturate(FogParam.w),pow(saturate(length(o.world)*FogParam.y-FogParam.x),max(FogParam.z,.0001))):0;
-    o.fog=float4(lerp(FogNearColor.rgb,FogFarColor.rgb,f),f);
+    o.fog=0;
+    o.sceneFog=0;
+    o.fogFade=FogNearColor.w;
+    if(FogParam.y>0 && FogParam.w>0){
+        float power=max(FogParam.z,.0001);
+        float cap=saturate(FogParam.w);
+        float f=min(cap,pow(saturate(length(o.world)*FogParam.y-FogParam.x),power));
+        o.fog=float4(lerp(FogNearColor.rgb,FogFarColor.rgb,f),f);
+        // Match the forward fog metric in standard clip space. A reverse-Z
+        // perspective has a positive clip Z intercept relative to clip W.
+        float4 z=ViewProj[2],w=ViewProj[3];
+        bool reverseDepth=z.w*dot(w.xyz,w.xyz)>w.w*dot(z.xyz,w.xyz);
+        float3 fogClip=float3(o.position.xy,reverseDepth?o.position.w-o.position.z:o.position.z);
+        float sceneF=min(cap,pow(saturate(length(fogClip)*FogParam.y-FogParam.x),power));
+        o.sceneFog=float4(lerp(FogNearColor.rgb,FogFarColor.rgb,sceneF),sceneF);
+    }
     return o;
 }
 #else
 // Only called after the visible surface hit has been solved, never in tracing.
 float3 rippleReflectionNormal(float3 hit,float3 normal,float coverage){
-#ifdef DBL_NO_RIPPLES
-    return normal;
-#else
     float3 up=normalize(Plane.xyz);
     float3 tangent=normalize(cross(abs(up.z)<.95?float3(0,0,1):float3(0,1,0),up));
     float3 bitangent=cross(up,tangent);
-    float2 uv=float2(dot(hit,tangent),dot(hit,bitangent))/max(DBL_RIPPLE_SIZE,.01);
+    float2 uv=float2(dot(hit,tangent),dot(hit,bitangent))/72.0;
     float2 dx=ddx(uv),dy=ddy(uv);
     float footprint=max(length(dx),length(dy));
     float energy=saturate((abs(Wave.x)+abs(Detail.x)+abs(Wave.w))/max(Bounds.z*.15,.001));
-    float strength=DBL_RIPPLE_STRENGTH*energy*(1-smoothstep(.025,.12,footprint));
+    float strength=energy*(1-smoothstep(.025,.12,footprint));
     [branch]if(coverage<=0||strength<=.00001)return normal;
     float lod=max(0,log2(max(footprint*128,1)));
     // Fixed surface coordinates: only the mixture changes, never the UVs.
@@ -225,11 +233,6 @@ float3 rippleReflectionNormal(float3 hit,float3 normal,float coverage){
     float2 b=second.rg*RippleWeights.z+second.ba*RippleWeights.w;
     float2 slope=a*.65+float2(b.y,-b.x)*.35;
     return normalize(normal+strength*(tangent*slope.x+bitangent*slope.y));
-#endif
-}
-float4 PSRippleTest(float4 position:SV_POSITION):SV_TARGET {
-    float3 n=rippleReflectionNormal(float3(position.xy/512*Detail.w,0),float3(0,0,1),1);
-    return float4(n*.5+.5,1);
 }
 float radius(float z) {
     // Fallout LiquidCore: at most four comparisons for 2..16 sorted rings.
@@ -267,9 +270,6 @@ float crossSection(float2 p){
 // faceted, but interpolate shared vertex gradients across each polygon side.
 // This is the same distinction as smooth shading on a low-poly glass shell.
 float2 opticalSectionGradient(float2 p){
-#ifdef DBL_FACETED_OPTICAL_NORMALS
-    return sectionGradient(p);
-#else
     int count=(int)CavityPlanes[0].w;
     if(count<3)return sectionGradient(p);
     float best=-1e30;int face=0;
@@ -288,13 +288,8 @@ float2 opticalSectionGradient(float2 p){
     float2 edge=b-a;
     float t=saturate(dot(p/best-a,edge)/max(dot(edge,edge),1e-8));
     return lerp((before+current)*.5,(current+after)*.5,t);
-#endif
 }
-float4 PSShapeTest(float4 position:SV_POSITION):SV_TARGET {
-    float2 q=(position.xy/512-.5)*2*Bounds.z;
-    return float4(crossSection(q)/(2*Bounds.z),1,0,1);
-}
-float fieldFromCavity(float3 p,float cavity) {
+float fieldWithRadius(float3 p,float cavity,float localRadius,bool radiusKnown) {
     float displacement;
     // Zero-wave liquid still needs the original meniscus, including refraction.
     // Skip only mathematically zero wave terms; keep the same tracing lattice.
@@ -304,9 +299,6 @@ float fieldFromCavity(float3 p,float cavity) {
         float a=Wave.x*Detail.y,b=Detail.x*Detail.z;
         displacement=a*u+b*v
             +Wave.w*sin(dot(p,TunedModes[2].xyz)+TunedModes[2].w);
-#ifndef DBL_DISABLE_TUNED_INTERACTION
-        displacement+=TunedInfo.y*.35*(abs(a)+abs(b))*u*v;
-#endif
     }else{
     float u=sin(dot(p.xy,float2(.8,.6))*Wave.y+Wave.z*3);
     float v=sin(dot(p,float3(-.48,.64,.6))*Wave.y*1.73-Wave.z*5.1);
@@ -317,7 +309,7 @@ float fieldFromCavity(float3 p,float cavity) {
     float wall=-cavity;
     float rimHeight=.06,rimWidth=.35;
     [branch]if(ViscousSurface.x>0 || ViscousSurface.y>0){
-        float localRadius=radius(clamp(p.z,Bounds.x,Bounds.y));
+        if(!radiusKnown)localRadius=radius(clamp(p.z,Bounds.x,Bounds.y));
         rimHeight+=min(.06*ViscousSurface.x,localRadius*.03);
         rimWidth+=min(.35*ViscousSurface.y,localRadius*.15);
     }
@@ -325,13 +317,11 @@ float fieldFromCavity(float3 p,float cavity) {
     float meniscus=rimHeight*pow(saturate(1-wall/rimWidth),3);
     return dot(p,Plane.xyz)-Plane.w-displacement-meniscus;
 }
+float fieldFromCavity(float3 p,float cavity) {
+    return fieldWithRadius(p,cavity,0,false);
+}
 float cavityField(float3 q);
 float field(float3 p){return fieldFromCavity(p,cavityField(p));}
-float4 PSTunedWaveTest(float4 position:SV_POSITION):SV_TARGET{
-    float3 p=float3((position.xy/32-.5)*2*Bounds.z,(Bounds.x+Bounds.y)*.5);
-    // Isolate the shared displacement expression from the unchanged meniscus.
-    return float4(-fieldFromCavity(p,-1)+dot(p,Plane.xyz)-Plane.w,0,0,1);
-}
 // Fallout wall-contact history, bilinearly interpolated with angular wrap.
 float wetSample(int row,int angle){int wrapped=angle&15;return WetFilm[row*4+(wrapped>>2)][wrapped&3];}
 float wetCoverage(float3 p){
@@ -359,9 +349,7 @@ float cavityField(float3 q) {
 float3 surfaceShadingNormal(float3 p){
     const float e=.025;
     bool interior=false;
-#ifndef DBL_REFERENCE_SURFACE_NORMAL
     [branch]if(TunedInfo.z>0)interior=cavityField(p)<-.35*(1+ViscousSurface.y)-e*TunedInfo.z-.0001;
-#endif
     [branch]if(interior && Wave.x*Detail.y==0 && Detail.x*Detail.z==0 && Wave.w==0)
         return normalize(Plane.xyz);
     float3 x=float3(e,0,0),y=float3(0,e,0),z=float3(0,0,e);
@@ -373,10 +361,6 @@ float3 surfaceShadingNormal(float3 p){
     return normalize(float3(fieldFromCavity(p+x,xp)-fieldFromCavity(p-x,xm),
         fieldFromCavity(p+y,yp)-fieldFromCavity(p-y,ym),
         fieldFromCavity(p+z,zp)-fieldFromCavity(p-z,zm)));
-}
-float4 PSIntegrationTest(float4 position:SV_POSITION):SV_TARGET {
-    float crossing=position.x/512;
-    return float4(segmentWet(-crossing,1-crossing),0,0,1);
 }
 // Ported from Fallout DBL shaders/BottleLens.hlsli.
 // Analytic liquid-cylinder lens. Two Snell interfaces, no marching or textures.
@@ -458,9 +442,6 @@ float cachedLiquidBoundary(float3 q,inout int segment,inout float4 endpoints){
 // camera-relative draw. A conservative projected bounding sphere handles FOV,
 // object scale and resolution without a CPU readback or per-pixel derivatives.
 int colorTraceSteps(Pixel p,float sphere){
-#ifdef DBL_FULL_TRACE
-    return 96;
-#else
     if(BubbleInfo.z<=0 || Viewport.z<=0 || Viewport.w<=0)return 96;
     float4 center=p.clipOrigin+p.clipZ*((Bounds.x+Bounds.y)*.5);
     float wRadius=sphere*length(float3(p.clipX.w,p.clipY.w,p.clipZ.w));
@@ -474,11 +455,9 @@ int colorTraceSteps(Pixel p,float sphere){
     // of 48/72/96 tier jumps. No opacity, wave amplitude or lens fade.
     if(projected<48)return (int)round(lerp(24,48,smoothstep(12,48,projected)));
     return (int)round(lerp(48,96,smoothstep(48,128,projected)));
-#endif
 }
 void traceRange(float3 origin,float3 direction,float nearT,float farT,int steps,out int first,out int last){
     first=0;last=steps;
-#ifndef DBL_FULL_TRACE
     float stepSize=(farT-nearT)/steps;
     if(stepSize<=1e-8)return;
     float radius=Bounds.z*max(1,CavityPlanes[0].z);
@@ -510,7 +489,6 @@ void traceRange(float3 origin,float3 direction,float nearT,float farT,int steps,
     if(leave<enter){last=0;return;}
     first=clamp((int)floor((enter-nearT)/stepSize)-1,0,steps);
     last=clamp((int)ceil((leave-nearT)/stepSize)+1,first,steps);
-#endif
 }
 float profileSlope(int i){
     return (Rings[i+1].y-Rings[i].y)/max(Rings[i+1].x-Rings[i].x,.0001);
@@ -589,61 +567,14 @@ float3 liquidBackgroundTarget(float3 exitPoint,float3 outgoing,float3 forward){
     float distance=4*Bounds.z+dot(center-exitPoint,forward);
     return exitPoint+outgoing*(max(0,distance)/max(dot(outgoing,forward),.15));
 }
-float4 PSBackgroundPlaneTest(Pixel p):SV_TARGET {
-    float3 center=float3(0,0,(Bounds.x+Bounds.y)*.5);
-    float3 forward=float3(0,1,0);
-    float depth=0;
-    [unroll]for(int i=-2;i<=2;++i){
-        float3 ray=normalize(float3(i*.3,1,0));
-        float3 target=liquidBackgroundTarget(center,ray,forward);
-        depth=max(depth,abs(dot(target-center,forward)-4*Bounds.z));
-    }
-    return depth<.001?float4(0,1,0,1):float4(1,0,0,1);
-}
-float4 PSLensBoundaryTest(Pixel p):SV_TARGET {
-    float3 exitPoint,outgoing;float3 entry=float3(0,0,Plane.w);
-    bool valid=profileLiquidLensRay(entry,float3(0,0,-1),exitPoint,outgoing);
-    return valid&&abs(exitPoint.z-Bounds.x)<.03?float4(0,1,0,1):float4(1,0,0,1);
-}
 // Probe adjacent rays across submerged profile rings, away from the cap and
 // free-surface boundaries. A visible refracted-direction step is a failure.
-float4 PSLensContinuityTest(Pixel p):SV_TARGET {
-    float jump=0;
-    [loop]for(int i=1;i<(int)Bounds.w-1;++i){
-        float z=Rings[i].x;
-        if(z>Bounds.x+.1 && z<Plane.w-.5){
-            float3 a=float3(radius(z-.03),0,z-.03);
-            float3 b=float3(radius(z+.03),0,z+.03);
-            float3 ra=refract(float3(-1,0,0),liquidBoundaryNormal(a),1/1.333);
-            float3 rb=refract(float3(-1,0,0),liquidBoundaryNormal(b),1/1.333);
-            jump=max(jump,length(ra-rb));
-        }
-    }
-    return jump<.035?float4(0,1,0,1):float4(1,0,0,1);
-}
 float3 shadingNormal(Pixel p) {
     // Preserve the mesh author's smoothing across height rings and triangles.
     // Derivative normals are face normals and visibly band this low-poly shell.
     return normalize(p.normal);
 }
 // Probe the actual entry refraction across every angular side boundary.
-float4 PSAngularContinuityTest(float4 position:SV_POSITION):SV_TARGET {
-    float jump=0;int count=(int)CavityPlanes[0].w;
-    float z=lerp(Bounds.x,Bounds.y,.35),r=radius(z);
-    [loop]for(int i=0;i<count;++i){
-        float2 a=CavityPlanes[i].xy,b=CavityPlanes[i+1==count?0:i+1].xy;
-        float det=a.x*b.y-a.y*b.x;
-        float2 vertex=float2(b.y-a.y,a.x-b.x)/det;
-        float2 delta=float2(-vertex.y,vertex.x)*.0001;
-        float2 left=vertex-delta,right=vertex+delta;
-        left*=r/crossSection(left);right*=r/crossSection(right);
-        float3 incident=-normalize(float3(vertex,0));
-        float3 x=refract(incident,liquidBoundaryNormal(float3(left,z)),1/1.333);
-        float3 y=refract(incident,liquidBoundaryNormal(float3(right,z)),1/1.333);
-        jump=max(jump,length(x-y));
-    }
-    return float4(jump,0,0,1);
-}
 // Use the authored outward orientation, independent of projection handedness.
 // Native Skyrim views and offline LH views have opposite screen winding.
 void selectFrontShell(Pixel p){
@@ -651,45 +582,8 @@ void selectFrontShell(Pixel p){
     if(dot(face,p.normal)<0)face=-face;
     clip(dot(face,p.localEye-p.local));
 }
-float4 PSFacingTest(Pixel p):SV_TARGET {
-    selectFrontShell(p);
-    return dot(p.normal,normalize(p.localEye-p.local))>0?float4(1,0,0,1):float4(0,1,0,1);
-}
-float4 PSNormalTest(Pixel p):SV_TARGET {
-#ifdef DBL_REFERENCE_NORMAL
-    return float4(normalize(p.normal)*.5+.5,1);
-#else
-    return float4(shadingNormal(p)*.5+.5,1);
-#endif
-}
 Texture2D<float4> DownsampledScene : register(t12);
 static float UseDownsampledScene=0;
-// Diagnostic builds may override this; normal rendering is the default.
-#ifndef DBL_REFRACTION_DIAGNOSTIC
-#define DBL_REFRACTION_DIAGNOSTIC 0
-#endif
-#if DBL_REFRACTION_DIAGNOSTIC
-static int DiagnosticState=0;
-float3 diagnosticColor(int state){
-    if(state==0)return float3(.25,.25,.25); // No liquid on this ray.
-    if(state==1)return float3(1,1,1);       // Lens disabled or unavailable.
-    if(state==2)return float3(1,0,0);       // No valid entry crossing.
-    if(state==3)return float3(1,.2,0);      // Interior trace failed.
-    if(state==4)return float3(1,0,1);       // Internal reflection path failed.
-    if(state==5)return float3(0,0,1);       // Projection unusable or off screen.
-    if(state==6)return float3(0,1,1);       // Foreground depth rejection.
-    if(state==8)return float3(1,1,0);       // Valid, but <=10% scene transmission.
-    return float3(0,1,0);                  // Valid screen-space liquid lens.
-}
-
-int diagnosticFinalState(int state,float3 transmission,bool foreground){
-    if(state==7||state==8){
-        if(foreground)return 6;
-        if(max(transmission.x,max(transmission.y,transmission.z))<=.1)return 8;
-    }
-    return state;
-}
-#endif
 float3 sampleRefractionScene(float2 pixel,float2 size,float depth){
     if(UseDownsampledScene>.5){
         uint w,h,levels;DownsampledScene.GetDimensions(0,w,h,levels);
@@ -716,19 +610,17 @@ void rejectForwardForeground(float2 pixel,float depth){
 float4 opticalResult(float3 light,float3 transmission,float2 target,float depth){
     float2 pixel=ForwardPixel; // supplied below through the pixel entry point
     float2 size=Refraction.yz;
-    float2 shifted=clamp(target,.5,size-.5);bool valid=true;
+    int4 bounds=SceneTexelBounds(Viewport);
+    float2 shifted=clamp(target,bounds.xy+.5,bounds.zw+.5);bool valid=true;
     // Only the sampled footprint contributes color. Intermediate screen pixels
     // are not points on the refracted 3D ray (e.g. a bottle cork or strap).
     {
         int2 corner=int2(floor(shifted-.5));
         [unroll]for(int y=0;y<2;y++)[unroll]for(int x=0;x<2;x++){
-            int2 tap=clamp(corner+int2(x,y),int2(0,0),int2(size)-1);
+            int2 tap=clamp(corner+int2(x,y),bounds.xy,bounds.zw);
             if(orderedSceneDepth(SceneDepth.Load(int3(tap,0)))<orderedSceneDepth(depth)-1e-6)valid=false;
         }
     }
-#if DBL_REFRACTION_DIAGNOSTIC
-    return float4(diagnosticColor(diagnosticFinalState(DiagnosticState,transmission,!valid)),1);
-#endif
     float3 scene=valid?sampleRefractionScene(shifted,size,depth):SceneColor.Load(int3(int2(pixel),0)).rgb;
     // Match the existing half-float optical targets, including quantization.
     light=f16tof32(f32tof16(light));transmission=f16tof32(f32tof16(transmission));
@@ -738,10 +630,6 @@ float4 opticalResult(float3 light,float3 transmission,float2 target,float depth)
 struct OpticalOutput { float4 light:SV_TARGET0;float4 transmission:SV_TARGET1;float4 distortion:SV_TARGET2; };
 OpticalOutput opticalResult(float3 light,float3 transmission,float2 target,float depth){
     OpticalOutput o;o.light=float4(light,1);o.transmission=float4(transmission,1);o.distortion=float4(target,depth,1+UseDownsampledScene);
-#if DBL_REFRACTION_DIAGNOSTIC
-    int state=diagnosticFinalState(DiagnosticState,transmission,false);
-    o.light=float4(diagnosticColor(state),1);o.transmission=0;o.distortion.w=100+state;
-#endif
     return o;
 }
 #endif
@@ -759,21 +647,16 @@ static float NativeLiquidDepth;
 float4 PSMain(Pixel p) : SV_TARGET {
 #endif
     RefractionDepthSign=(Refraction.x==2||Refraction.x==4)?-1:1;
-    if(Refraction.x>=3)RefractionDepthSign=ProjectionDepthSign(RefractionDepthSign);
-#ifdef DBL_REFERENCE_EYE
-    p.localEye=Eye.xyz; // Offline camera-reference path; production uses VS-derived eye.
-#endif
+    if(Refraction.x>=3&&Refraction.x<5)RefractionDepthSign=ProjectionDepthSign(RefractionDepthSign);
     selectFrontShell(p);
 #ifdef DBL_FORWARD
     // Reject foreground before tracing the bottle. Refraction still tests the shifted taps.
     rejectForwardForeground(p.position.xy,p.position.z);
 #endif
-#ifndef DBL_DISABLE_NATIVE_LIQUID_UV
     // The cloned UV controller is evaluated by Skyrim on this visible material.
     // Undo its transform for glass detail; only the liquid sampler consumes it.
     // Patches using this mode preserve identity static UVs on the source glass.
     if((((uint)round(LiquidMaterial.w)&1)!=0))p.uv=(p.uv-LiquidAnimation.xy)/max(abs(LiquidAnimation.zw),.000001);
-#endif
     float detailLOD=Eye.z==-12345?Eye.x:1;
     bool staticLOD=Eye.z==-12345&&Eye.y<=0;
     float3 dir=normalize(p.local-p.localEye);
@@ -798,14 +681,16 @@ float4 PSMain(Pixel p) : SV_TARGET {
         traceRange(p.localEye,dir,nearT,farT,steps,first,last);
         float3 previous=p.localEye+dir*(nearT+first*stepSize);
         int colorSegment=0;float4 colorEndpoints=0;
-        float previousWall=crossSection(previous.xy)-colorRadius(clamp(previous.z,Bounds.x,Bounds.y),colorSegment,colorEndpoints);
+        float previousRadius=colorRadius(clamp(previous.z,Bounds.x,Bounds.y),colorSegment,colorEndpoints);
+        float previousWall=crossSection(previous.xy)-previousRadius;
         float previousCavity=max(previousWall,max(Bounds.x-previous.z,previous.z-Bounds.y));
-        float previousSurface=staticLOD?dot(previous,Plane.xyz)-Plane.w:fieldFromCavity(previous,previousCavity);
+        float previousSurface=staticLOD?dot(previous,Plane.xyz)-Plane.w:fieldWithRadius(previous,previousCavity,previousRadius,true);
         [loop] for(int i=first;i<last;i++) {
             float3 q=p.localEye+dir*(nearT+(i+1)*stepSize);
-            float wall=crossSection(q.xy)-colorRadius(clamp(q.z,Bounds.x,Bounds.y),colorSegment,colorEndpoints);
+            float localRadius=colorRadius(clamp(q.z,Bounds.x,Bounds.y),colorSegment,colorEndpoints);
+            float wall=crossSection(q.xy)-localRadius;
             float cavity=max(wall,max(Bounds.x-q.z,q.z-Bounds.y));
-            float f=staticLOD?dot(q,Plane.xyz)-Plane.w:fieldFromCavity(q,cavity);
+            float f=staticLOD?dot(q,Plane.xyz)-Plane.w:fieldWithRadius(q,cavity,localRadius,true);
             // Wall entry and free-surface exit can both occur within one step.
             // Intersect their linear intervals before computing occupied length.
             float enter=0,leave=1;
@@ -831,10 +716,6 @@ float4 PSMain(Pixel p) : SV_TARGET {
             previous=q;previousSurface=f;previousWall=wall;
         }
     }
-#ifdef DBL_SURFACE_DIAGNOSTIC
-    // Actual integrated occupancy and top boundary; no light, normals or optics.
-    return lengthWet>0 ? (surface>.5?float4(1,.4,.15,1):float4(.55,.02,.02,1)) : float4(0,0,0,1);
-#endif
 #ifdef DBL_NATIVE_GLASS
     clip(lengthWet-0.00001);
     float3 nativeEntry=p.localEye+dir*wetEntry;
@@ -843,16 +724,45 @@ float4 PSMain(Pixel p) : SV_TARGET {
 #endif
     float3 normal=shadingNormal(p);
     uint textureFlags=(uint)Eye.w;
-    float gloss=1;float wear=0;float3 wearColor=GlassColor.rgb;
-    if((textureFlags&1)&&effectWeight(12)>0&&LiquidMaterial.x<.5){
+    uint glassFlags=(uint)LiquidMaterial.x;
+    const bool neutralGlass=(glassFlags&2u)!=0;
+    const bool clearPreview=(glassFlags&4u)!=0;
+    const float3 luminance=float3(.2126,.7152,.0722);
+#ifndef DBL_NATIVE_GLASS
+    const float glassMipBias=glassSurfaceMipBias(textureFlags);
+    const bool linearClearGlass=(neutralGlass||(glassFlags&16u)!=0)&&Appearance.y<=.5&&usesPreExposedScene(textureFlags);
+    // The neutral DBL shell uses a legacy sRGB gray of .40. Its diffuse
+    // reflectance in the linear scene is .132868, before room lighting.
+    float3 glassPigment=GlassColor.rgb;
+    if(linearClearGlass)glassPigment=neutralGlass?.13286832.xxx:decodeLegacySRGB(GlassColor.rgb);
+#else
+    const float3 glassPigment=GlassColor.rgb;
+#endif
+    float gloss=1;float wear=0;float3 wearColor=glassPigment;
+    if((textureFlags&1)&&effectWeight(12)>0&&(glassFlags&1u)==0){
+#ifdef DBL_NATIVE_GLASS
         float4 base=SurfaceBase.Sample(BaseSampler,p.uv);
-        // Preserve the original authored pattern and color. Do not extract
-        // high-frequency contrast or normalize the texture's color channels.
+#else
+        float4 base=(glassFlags&8u)!=0?InventoryGlassBase.SampleBias(BaseSampler,p.uv,glassMipBias):
+                                      SurfaceBase.SampleBias(BaseSampler,p.uv,glassMipBias);
+#endif
+        // Use the original coverage and luminance of the wear. The neutral
+        // material only removes the color that was baked into the glass.
         wear=saturate(base.a)*.55*effectWeight(12);
         wearColor=max(0,base.rgb);
+#ifndef DBL_NATIVE_GLASS
+        // Decode the wear texture once. Keep the texture alpha and the original
+        // lighting, so dirt and scratches remain visible in direct light.
+        if(linearClearGlass&&(textureFlags&8192u)==0)wearColor=decodeLegacySRGB(wearColor);
+#endif
+        if(neutralGlass)wearColor=dot(wearColor,luminance).xxx;
     }
     if((textureFlags&2)&&effectWeight(12)>0){
-        float4 mapped=SurfaceNormal.Sample(NormalSampler,p.uv);
+#ifdef DBL_NATIVE_GLASS
+        float4 mapped=(textureFlags&64)?SurfaceNormal.Sample(BaseSampler,p.uv):SurfaceNormal.Sample(NormalSampler,p.uv);
+#else
+        float4 mapped=(textureFlags&64)?SurfaceNormal.SampleBias(BaseSampler,p.uv,glassMipBias):SurfaceNormal.SampleBias(NormalSampler,p.uv,glassMipBias);
+#endif
         float3 tangentNormal=normalize(mapped.xyz*2-1);
         float3 detailNormal=normalize(p.tangent*tangentNormal.x+p.bitangent*tangentNormal.y+p.normal*tangentNormal.z);
         normal=normalize(lerp(normal,detailNormal,effectWeight(12)));gloss=saturate(mapped.w);
@@ -868,9 +778,6 @@ float4 PSMain(Pixel p) : SV_TARGET {
     float3 light=normalize(view+tangent*.65+float3(0,0,.5));
     float highlight=pow(saturate(dot(normal,normalize(light+view))),AuthoredSpec.w)*.28*gloss;
     float glassAlpha=saturate(Appearance.x+.35*fresnel+highlight);
-#ifdef DBL_SCATTERING_TEST
-    return float4(liquidAlpha,0,saturate(lengthWet/max(Bounds.z*.6,.001)),1);
-#endif
     float thickness=lengthWet/max(Bounds.z*2,.001)*effectWeight(16)*(1+VisualLight.w);
     // Wavelength-dependent attenuation: shallow paths stay brighter while
     // longer paths become darker and more saturated without contour thresholds.
@@ -953,7 +860,7 @@ float4 PSMain(Pixel p) : SV_TARGET {
     float3 surfaceLight=surface*(liquidTint*.16+.14*pow(saturate(dot(reflectionNormal,normalize(light+view))),48));
     surfaceLight*=effectWeight(9);
     surfaceLight+=foamSignal*float3(.28,.31,.30);
-    float3 glass=GlassColor.rgb*(.3+.55*fresnel);
+    float3 glass=glassPigment*(.3+.55*fresnel);
     float3 glassHighlight=highlight*float3(.9,.95,1)*effectWeight(11);
     float3 reflectedLight=0;
     float3 wearLighting=1;
@@ -972,7 +879,8 @@ float4 PSMain(Pixel p) : SV_TARGET {
         float3 directionalColor=useCS?csDirectional(max(0,LightColor)):max(0,LightColor);
         float3 ambientNormal=max(0,mul(Ambient,float4(n,1)));
         float3 ambientVolume=max(0,float3(Ambient[0].w,Ambient[1].w,Ambient[2].w));
-        float3 illumination=(useCS?csAmbient(ambientNormal):ambientNormal)+directionalColor*saturate(dot(n,l));
+        float3 ambientLighting=useCS?csAmbient(ambientNormal):ambientNormal;
+        float3 illumination=ambientLighting+directionalColor*saturate(dot(n,l));
         float3 specular=directionalColor*pow(saturate(dot(n,normalize(l+v+1e-6))),AuthoredSpec.w)*gloss*AuthoredSpec.rgb;
         float3 wetSpecular=directionalColor*pow(saturate(dot(n,normalize(l+v+1e-6))),24);
         float3 sn=modelLighting?surfaceNormal:normalize(mul(p.basis,surfaceNormal));
@@ -991,8 +899,13 @@ float4 PSMain(Pixel p) : SV_TARGET {
         float3 topLight=(useCS?csAmbient(ambientTop):ambientTop)+liquidSun*(1+VisualLight.x)*saturate(dot(sn,l));
         float3 topSpecular=liquidSun*pow(saturate(dot(sn,normalize(l+v+1e-6))),48);
         float3 rippleSpecular=liquidSun*pow(saturate(dot(rn,normalize(l+v+1e-6))),48);
-        uint2 cluster=0;if(useCS)cluster=csCluster(p.position);
-        uint lightCount=useCS?min(CSStrictCount,15)+cluster.y:(uint)clamp((int)LightCounts.x,0,7);
+        uint2 cluster=0;
+        if(useCS){
+            // Community Shaders builds the clusters in camera space.
+            const float viewDepth=csPreExposed() ? dot(p.viewBasis[2],p.local-p.localEye) : rcp(max(p.position.w,1e-6));
+            cluster=csCluster(p.position.xy,viewDepth);
+        }
+        uint lightCount=useCS?csStrictCount()+cluster.y:(uint)clamp((int)LightCounts.x,0,7);
         bool reflectionSource=FittingPosition.y>.5;
         bool fromDraw=FittingColor.w!=0 && DonorPosition.w>0 &&
             (reflectionSource ? DonorCounts.x>=1 && DonorCounts.y>=1 : DonorCounts.x==1);
@@ -1041,6 +954,10 @@ float4 PSMain(Pixel p) : SV_TARGET {
             float3 delta=lightPosition.xyz-lightingPosition;
             float distance=length(delta); float3 direction=delta/max(distance,.0001);
             float attenuation=useCS?csAttenuation(distance,csLight):1-pow(saturate(distance/max(lightPosition.w,.0001)),2);
+            if(useCS){
+                if(attenuation<1e-5)continue;
+                incidentColor*=csShadow(csLight,Eye.xyz+mul(p.basis,p.local));
+            }
             float3 color=incidentColor*attenuation;
             illumination+=color*saturate(dot(n,direction));
             specular+=color*pow(saturate(dot(n,normalize(direction+v+1e-6))),AuthoredSpec.w)*gloss*AuthoredSpec.rgb;
@@ -1053,25 +970,62 @@ float4 PSMain(Pixel p) : SV_TARGET {
             rippleSpecular+=topColor*pow(saturate(dot(rn,normalize(topDirection+v+1e-6))),48);
             topSpecular+=topColor*pow(saturate(dot(sn,normalize(topDirection+v+1e-6))),48);
         }
+#ifndef DBL_NATIVE_GLASS
+        if(useCS && csPreExposed() && csLinear()){
+            // Linear CS normalizes legacy direct surface lighting by 1/pi.
+            // Ambient and liquid transmission already have their own lighting weights.
+            const float inversePi=.3183098862;
+            illumination=lerp(ambientLighting,illumination,inversePi);
+            specular*=inversePi;
+            wetSpecular*=inversePi;
+        }
+#endif
         volumeLight=lerp(float3(1,1,1),volumeLight,effectWeight(13));
         illumination=lerp(float3(1,1,1),illumination,effectWeight(13));
         topLight=lerp(float3(1,1,1),topLight,effectWeight(13));
+#if !defined(DBL_OPTICAL) && !defined(DBL_NATIVE_GLASS)
+        if(usesInventoryDisplayColor(textureFlags)){
+            // A split UI layer cannot tint the world image behind the item.
+            // Use neutral preview light for the liquid's own color.
+            volumeLight=1;
+            topLight=1;
+        }
+#endif
         specular*=effectWeight(13)*effectWeight(11);rippleSpecular*=effectWeight(13);topSpecular*=effectWeight(13);
         liquid*=volumeLight;
         surfaceLight=surface*(liquidTint*.2*topLight+rippleSpecular*.22)*effectWeight(9);
         surfaceLight+=meniscusRim*topSpecular*.16;
         surfaceLight+=foamSignal*(float3(.28,.31,.30)*topLight+topSpecular*.15);
-        glassAlpha=saturate(Appearance.x+.35*fresnel);
-        glass=GlassColor.rgb*.3*illumination;
+        float grazingOpacity=.35*fresnel;
+#ifndef DBL_NATIVE_GLASS
+        // The legacy opacity lift adds a pale band when glass is blended in
+        // linear MAIN. Keep the authored opacity and the Fresnel reflection.
+        if(usesPreExposedScene(textureFlags))grazingOpacity=0;
+#endif
+        glassAlpha=saturate(Appearance.x+grazingOpacity);
+        float3 diffuseGlassLight=illumination;
+#ifndef DBL_NATIVE_GLASS
+        if(linearClearGlass){
+            // Clear glass scatters little ambient light across the whole
+            // shell. Leave direct diffuse, highlights and transmission separate.
+            diffuseGlassLight=max(0,illumination-ambientLighting*(.75*effectWeight(13)));
+        }
+#endif
+        glass=glassPigment*.3*diffuseGlassLight;
         glassHighlight=specular*.35;
         // A restrained coating tint with deliberately broad, strong wet highlights
         // its existing specular response. Keep transmission/refraction untouched.
-        float3 wetTint=lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*lerp(.08,.70,saturate(WetInfo.w)));
+        float3 wetTint=neutralGlass?float3(1,1,1):
+            lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*lerp(.08,.70,saturate(WetInfo.w)));
         glass*=wetTint;glassHighlight*=wetTint;
         glass+=wetSpecular*(lerp(.9,1.8,saturate(WetInfo.w))*wet);
-        wearLighting=illumination;
+        wearLighting=diffuseGlassLight;
         if(GlassColor.w>=2) {
             float3 reflected=Environment.SampleLevel(EnvironmentSampler,reflect(-worldView,worldNormal),0).rgb;
+#ifndef DBL_NATIVE_GLASS
+            // CS lights legacy material cubemaps with the surface's direct and ambient diffuse light.
+            if((textureFlags&4096)!=0 && usesPreExposedScene(textureFlags))reflected*=illumination;
+#endif
             reflectedLight=max(0,reflected)*max(0,EnvironmentData.x*MaterialData.x)*fresnel;
             if(surface>0)surfaceLight+=surface*max(0,Environment.SampleLevel(EnvironmentSampler,reflect(-worldView,worldReflectionNormal),0).rgb)*max(0,EnvironmentData.x*MaterialData.x)*liquidFresnel*(1+.2*meniscusRim)*effectWeight(9);
         }
@@ -1087,8 +1041,15 @@ float4 PSMain(Pixel p) : SV_TARGET {
     // Surface highlights are reflected radiance, independent of shell opacity.
     // Keep authored material response, wear occlusion and the glass feature gate.
     glassHighlight*=effectWeight(17)*(1-wear);
-    if(Appearance.y<=.5 && LiquidEffects.x>0)
+    if(!neutralGlass && Appearance.y<=.5 && LiquidEffects.x>0)
         glass+=LiquidColor.rgb*(0.20*LiquidEffects.x);
+    if(clearPreview){
+        // Thin only the smooth glass. The separate wear mask keeps its original
+        // coverage, and reflected highlights and the liquid keep their color.
+        glassAlpha*=.40;
+        glass=dot(glass,luminance).xxx;
+        wearLighting=dot(wearLighting,luminance).xxx;
+    }
     float oldGlassAlpha=glassAlpha;
     glassAlpha=wear+oldGlassAlpha*(1-wear);
     glass=(wearColor*wearLighting*wear+glass*oldGlassAlpha*(1-wear))/max(glassAlpha,.001);
@@ -1100,10 +1061,15 @@ float4 PSMain(Pixel p) : SV_TARGET {
     // A colored deposit on the INNER wall, behind the original glass detail.
     // Actual contact history gates it: dry glass and submerged pixels get zero.
     float filmAlpha=.65*saturate(WetInfo.w)*wet*effectWeight(17)*(Appearance.y>.5?0:1);
-    float3 filmColor=max(0,LiquidColor.rgb)*wearLighting;
+    float3 filmColor=(neutralGlass?glassPigment:max(0,LiquidColor.rgb))*wearLighting;
+    float3 coatingTint=neutralGlass?float3(1,1,1):
+        lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*.65*saturate(WetInfo.w)*effectWeight(17));
     liquidAlpha*=1+VisualSurface.y; surfaceLight*=1+VisualSurface.y;
     glassHighlight*=(1+VisualSurface.x); reflectedLight*=(1+VisualSurface.x);
     glassAlpha*=1+VisualSurface.z; glassHighlight*=1+VisualSurface.z; reflectedLight*=1+VisualSurface.z;
+#ifndef DBL_NATIVE_GLASS
+    glassAlpha=sceneGlassOpacity(glassAlpha,textureFlags);
+#endif
     float underAlpha=filmAlpha+liquidAlpha*(1-filmAlpha);
     float3 underColor=filmColor*filmAlpha+(liquid*liquidAlpha+surfaceLight)*(1-filmAlpha);
     float alpha=glassAlpha+underAlpha*(1-glassAlpha);
@@ -1117,14 +1083,26 @@ float4 PSMain(Pixel p) : SV_TARGET {
     }
     // Fog only bottle radiance and its occluded share. Captured scenery already carries fog.
     float3 fogColor=p.fog.rgb;float fogAmount=saturate(p.fog.w);
-    if(csLighting()&&CSLinear){fogColor=pow(abs(fogColor),CSFogGamma);fogAmount=pow(fogAmount,CSFogAlphaGamma);}
-    premul=lerp(premul,fogColor*alpha,fogAmount);
-    float environmentWeight=0;float3 liquidEnvironment=0;
-    UseDownsampledScene=(LiquidEffects.z>.5 && lengthWet>0 && detailLOD>0)?LiquidEffects.z:0;
-#if DBL_REFRACTION_DIAGNOSTIC
-    DiagnosticState=lengthWet>0?1:0;
+#ifndef DBL_NATIVE_GLASS
+    const bool preExposed=usesPreExposedScene(textureFlags);
+    if(preExposed){
+        fogAmount=saturate(p.sceneFog.w);
+        if(fogAmount>0)fogColor=decodeLegacySRGB(p.sceneFog.rgb);
+    }else
 #endif
+        csConvertFog(fogColor,fogAmount);
+    premul=lerp(premul,fogColor*alpha,fogAmount);
+#ifndef DBL_NATIVE_GLASS
+    // Store the bottle's radiance in the same domain as the captured MAIN image.
+    const float sceneScale=glassRadianceScale(textureFlags);
+    if(preExposed && isfinite(p.fogFade) && p.fogFade>0)
+        premul*=p.fogFade;
+    premul=encodeBottleRadiance(premul,sceneScale);
+#endif
+    float environmentWeight=0;float3 liquidEnvironment=0;
     if(Refraction.x>0){
+        // Glass can displace the background even on a ray that misses the liquid.
+        UseDownsampledScene=TraceSettings.y;
         float3 opticalNormal=normalize(normal+(normal-normalize(p.normal))*TraceSettings.w); float3 viewNormal=mul(p.viewBasis,opticalNormal);
         viewNormal/=max(length(viewNormal),.0001);
         float2 shift=float2(viewNormal.x,-viewNormal.y)*Refraction.w*(1+LiquidEffects.y)*(.4+.6*saturate(thickness));
@@ -1154,9 +1132,6 @@ float4 PSMain(Pixel p) : SV_TARGET {
         float3 entry=p.localEye+dir*hi;
         bool reflected=false;
         bool valid=entryValid && traceLiquidLens(entry,dir,GlassColor.w>=2?2:0,exitPoint,outgoing,reflected);
-#if DBL_REFRACTION_DIAGNOSTIC
-        if(lengthWet>0)DiagnosticState=!entryValid?2:!valid?(reflected?4:3):5;
-#endif
         float screenWeight=0;
         if(valid){
             float3 forward=normalize(p.viewBasis[2]);
@@ -1170,14 +1145,12 @@ float4 PSMain(Pixel p) : SV_TARGET {
                     min(Viewport.x+Viewport.z-projected.x,Viewport.y+Viewport.w-projected.y));
                 screenWeight=smoothstep(0,.2,dot(outgoing,forward));
                 if(reflected)screenWeight*=smoothstep(0,8,edge);
-#if DBL_REFRACTION_DIAGNOSTIC
-                if(lengthWet>0)DiagnosticState=screenWeight>.05&&edge>=0?7:5;
-#endif
-                float fade=smoothstep(0,.3,lengthWet)*screenWeight;
+                float lensWeight=smoothstep(0,.3,lengthWet)*screenWeight*saturate(Refraction.w/4)*detailLOD;
                 // A small fixed pixel cap destroys the lens's negative image
                 // slope. Bound pathological projections by viewport extent,
                 // leaving normal bottle-scale inversion intact.
-                shift+=clamp(lensPixels,-Viewport.zw*.5,Viewport.zw*.5)*fade*saturate(Refraction.w/4)*detailLOD;
+                shift+=clamp(lensPixels,-Viewport.zw*.5,Viewport.zw*.5)*lensWeight;
+                if(lensWeight>0)UseDownsampledScene=TraceSettings.z;
             }
         }
         if(reflected && GlassColor.w>=2){
@@ -1185,6 +1158,9 @@ float4 PSMain(Pixel p) : SV_TARGET {
             float3 worldRay=normalize(mul(p.basis,outgoing));
             liquidEnvironment=max(0,Environment.SampleLevel(EnvironmentSampler,worldRay,0).rgb)
                 *max(0,EnvironmentData.x*MaterialData.x);
+#ifndef DBL_NATIVE_GLASS
+            liquidEnvironment=encodeBottleRadiance(liquidEnvironment,sceneScale);
+#endif
         }
         }
 #endif
@@ -1192,20 +1168,27 @@ float4 PSMain(Pixel p) : SV_TARGET {
 #ifdef DBL_NO_LIQUID_ENVIRONMENT
         environmentWeight=0;
 #endif
-#ifdef DBL_ENV_PATH_TEST
-        return float4(environmentWeight,alpha,0,1);
-#endif
-        if(TraceSettings.y>0 || TraceSettings.z>0)UseDownsampledScene=dot(shift,shift)>.0001?TraceSettings.z:TraceSettings.y;
+#ifdef DBL_FORWARD
+        // The upscaler reads only the pixel centers covered by this viewport.
+        int4 sceneBounds=SceneTexelBounds(Viewport);
+        float2 target=clamp(p.position.xy+shift,sceneBounds.xy+.5,sceneBounds.zw+.5);
+#else
         float2 target=clamp(p.position.xy+shift,Viewport.xy+.5,Viewport.xy+Viewport.zw-.5);
+#endif
         #ifdef DBL_OPTICAL
         float3 tint=lerp(float3(1,1,1),float3(1,.28,.38),1-exp(-lengthWet*.10));
         // Reallocate the same attenuated image weight; do not add a second
         // unbent scene image or modify material opacity/absorption.
-        float3 coatingTint=lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*.65*saturate(WetInfo.w)*effectWeight(17));
         float3 imageWeight=tint*coatingTint*(1-alpha)*effectWeight(15);
         return opticalResult(premul+imageWeight*liquidEnvironment*environmentWeight,
             imageWeight*(1-environmentWeight),target,p.position.z);
 #else
+        if(Refraction.x==5){
+            // This image was captured before the menu model. World depth has
+            // no meaning for the menu camera, so sample only the warped color.
+            float3 background=SceneColor.SampleLevel(SceneSampler,target/Refraction.yz,UseDownsampledScene).rgb;
+            return float4(premul+lerp(background,liquidEnvironment,environmentWeight)*(1-alpha),1);
+        }
         // Reject all four bilinear footprint taps if any belongs to foreground.
         int2 corner=int2(floor(target-.5));bool foreground=false;
         [unroll]for(int y=0;y<2;y++)[unroll]for(int x=0;x<2;x++){
@@ -1213,30 +1196,25 @@ float4 PSMain(Pixel p) : SV_TARGET {
             foreground=foreground||(orderedSceneDepth(SceneDepth.Load(int3(pixel,0)))<orderedSceneDepth(p.position.z)-1e-5);
         }
         if(foreground)target=p.position.xy;
-#if DBL_REFRACTION_DIAGNOSTIC
-        return float4(diagnosticColor(diagnosticFinalState(DiagnosticState,(1-alpha).xxx*(1-environmentWeight),foreground)),1);
-#endif
 #ifdef DBL_LIVE_COMPOSITE_PROBE
         // Opaque diagnostic only: scenery visible over this region identifies
         // a later engine write, not alpha transmission in this pixel shader.
         if(lengthWet>.15)return foreground?float4(1,0,1,1):float4(0,1,1,1);
 #endif
-#ifdef DBL_REFRACTION_COORDINATES
-        return float4(target/Refraction.yz,lengthWet>.1?1:0,1);
-#endif
         float3 transmitted=lerp(sampleRefractionScene(target,Refraction.yz,p.position.z),liquidEnvironment,environmentWeight);
         transmitted*=lerp(float3(1,1,1),float3(1,.28,.38),1-exp(-lengthWet*.10));
-        transmitted*=lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*.65*saturate(WetInfo.w)*effectWeight(17));
+        transmitted*=coatingTint;
         return float4(premul+transmitted*(1-alpha),1);
 #endif
     }
 #ifdef DBL_OPTICAL
-    return opticalResult(premul,(1-alpha).xxx*effectWeight(15)*lerp(float3(1,1,1),saturate(LiquidColor.rgb),wet*.65*saturate(WetInfo.w)*effectWeight(17)),p.position.xy,p.position.z);
+    return opticalResult(premul,(1-alpha).xxx*effectWeight(15)*coatingTint,p.position.xy,p.position.z);
 #else
-#if DBL_REFRACTION_DIAGNOSTIC
-    return float4(diagnosticColor(DiagnosticState),1);
+    float3 straightColor=premul/max(alpha,.001);
+#ifndef DBL_NATIVE_GLASS
+    straightColor=encodeInventoryRadiance(straightColor,textureFlags);
 #endif
-    return float4(premul/max(alpha,.001),alpha);
+    return float4(straightColor,alpha);
 #endif
 }
 #ifdef DBL_NATIVE_GLASS

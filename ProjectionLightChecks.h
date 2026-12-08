@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cmath>
 
 enum class ProjectionLights { Unknown, NoShadow, Shadow };
@@ -17,4 +18,8 @@ inline bool ShadowLightMayReach(const ProjectionLightSphere& light,const Project
     const double x=double(light.x)-bottle.x,y=double(light.y)-bottle.y,z=double(light.z)-bottle.z;
     const double range=double(light.radius)+bottle.radius;
     return x*x+y*y+z*z<=range*range;
+}
+
+inline bool PreferPreviousProjectionReceiver(std::size_t previousCoverage,std::size_t competingCoverage){
+    return previousCoverage>0&&previousCoverage>=competingCoverage;
 }

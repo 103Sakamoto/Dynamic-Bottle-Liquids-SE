@@ -6,8 +6,9 @@ struct NativeGlassBinding {
     ID3D11DeviceContext* context;
     ID3D11RenderTargetView* targets[8]{};
     ID3D11DepthStencilView* depth=nullptr;
-    ComPtr<ID3D11ShaderResourceView> diffuse,previousGlow;
+    ComPtr<ID3D11ShaderResourceView> diffuse,previousGlow,originalWear;
     bool glowBound=false;
+    bool wearBound=false;
     bool bound=false;
     explicit NativeGlassBinding(ID3D11DeviceContext* c):context(c){}
     static bool Eligible(ID3D11DeviceContext* c,D3D11_RENDER_TARGET_VIEW_DESC& desc,bool authoredBody=false,ID3D11RenderTargetView** primaryView=nullptr){
@@ -21,7 +22,7 @@ struct NativeGlassBinding {
         if(primaryView)*primaryView=target.Detach();
         return true;
     }
-    void Bind(ID3D11ShaderResourceView* liquid,ID3D11ShaderResourceView* glow=nullptr){
+    void Bind(ID3D11ShaderResourceView* liquid,ID3D11ShaderResourceView* glow=nullptr,bool keepGlassTexture=false){
         if(glow){
             context->PSGetShaderResources(3,1,&previousGlow);
             context->PSSetShaderResources(3,1,&glow);
@@ -30,10 +31,17 @@ struct NativeGlassBinding {
         context->OMGetRenderTargets(8,targets,&depth);
         context->PSGetShaderResources(0,1,&diffuse);
         context->OMSetRenderTargets(1,targets,depth);
+        if(keepGlassTexture){
+            context->PSGetShaderResources(10,1,&originalWear);
+            auto* wear=diffuse.Get();
+            context->PSSetShaderResources(10,1,&wear);
+            wearBound=true;
+        }
         context->PSSetShaderResources(0,1,&liquid);bound=true;
     }
     ~NativeGlassBinding(){if(!bound)return;
         if(glowBound){auto* old=previousGlow.Get();context->PSSetShaderResources(3,1,&old);}
+        if(wearBound){auto* old=originalWear.Get();context->PSSetShaderResources(10,1,&old);}
         auto* original=diffuse.Get();context->PSSetShaderResources(0,1,&original);
         context->OMSetRenderTargets(8,targets,depth);
         for(auto* t:targets)if(t)t->Release();if(depth)depth->Release();

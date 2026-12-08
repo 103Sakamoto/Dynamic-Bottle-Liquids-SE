@@ -1,3 +1,4 @@
 build/
 *.cso
 shader-build.json
+__pycache__/

@@ -3,14 +3,16 @@
 // 256-byte-aligned region, preserving D3D11.1 constant-buffer range semantics.
 struct ForwardCapture {
     static constexpr UINT stride=1792,perChunk=32;
-    struct Chunk {ComPtr<ID3D11Buffer> writable,constants,strictWritable,strictConstants;ComPtr<ID3D11UnorderedAccessView> views[perChunk],strictViews[perChunk];bool strictUsed=false;};
+    static constexpr UINT strictRows=(ShaderCompatibility::ClusteredLighting::maxStrictRegisters+15)&~15u;
+    struct Chunk {ComPtr<ID3D11Buffer> writable,constants,strictWritable,strictConstants;ComPtr<ID3D11UnorderedAccessView> views[perChunk],strictViews[perChunk];UINT strictRecords=0;};
     std::vector<Chunk> chunks;ComPtr<ID3D11ComputeShader> shader,csShader;
     bool supported=false;
+    bool partialConstantCopies=false;
     void initialize(ID3D11Device* device){
-        communityLighting.initialize();
         D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
         supported=SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,&options,sizeof(options)))&&options.ConstantBufferOffsetting;
         if(!supported)return;
+        partialConstantCopies=options.ConstantBufferPartialUpdate;
 
         ComPtr<ID3DBlob> code,error;
         check(D3DReadFileToBlob((root/"NativeCapture.cso").c_str(),&code));
@@ -34,14 +36,14 @@ struct ForwardCapture {
             chunk=std::move(pending);
         }
         bool csActive=bool(bindings.csStrict);
-        if(slot==0)chunk.strictUsed=false;
+        if(slot==0)chunk.strictRecords=0;
         if(csActive&&!chunk.strictConstants){
             Chunk pending;
             ComPtr<ID3D11Device> device;c->GetDevice(&device);D3D11_BUFFER_DESC d{};
-            d.ByteWidth=1280*perChunk;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            d.ByteWidth=strictRows*16*perChunk;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             check(device->CreateBuffer(&d,nullptr,&pending.strictConstants));d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
             check(device->CreateBuffer(&d,nullptr,&pending.strictWritable));
-            for(UINT i=0;i<perChunk;++i){D3D11_UNORDERED_ACCESS_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;v.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;v.Buffer.FirstElement=i*320;v.Buffer.NumElements=320;v.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+            for(UINT i=0;i<perChunk;++i){D3D11_UNORDERED_ACCESS_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;v.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;v.Buffer.FirstElement=i*strictRows*4;v.Buffer.NumElements=strictRows*4;v.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
                 check(device->CreateUnorderedAccessView(pending.strictWritable.Get(),&v,&pending.strictViews[i]));}
             chunk.strictWritable=std::move(pending.strictWritable);
             std::move(std::begin(pending.strictViews),std::end(pending.strictViews),std::begin(chunk.strictViews));
@@ -68,12 +70,20 @@ struct ForwardCapture {
         UINT base=UINT(slot)*stride/16;
         for(int i=0;i<3;++i){bindings.vsCB[i]=chunk.constants;bindings.vsFirst[i]=base+16*i;bindings.vsCount[i]=16;}
         for(int i=0;i<2;++i){bindings.psCB[i]=chunk.constants;bindings.psFirst[i]=base+48+16*i;bindings.psCount[i]=i==0?16:32;}
-        if(csActive){bindings.csStrict=chunk.strictConstants;bindings.csFirst=UINT(slot)*80;bindings.csCount=80;chunk.strictUsed=true;}
+        if(csActive){bindings.csStrict=chunk.strictConstants;bindings.csFirst=UINT(slot)*strictRows;bindings.csCount=strictRows;chunk.strictRecords=UINT(slot)+1;}
         bindings.fog=chunk.constants;bindings.fogFirst=base+96;bindings.fogCount=16;
         return true;
     }
-    void finish(ID3D11DeviceContext* c,size_t records){
+    void finish(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,size_t records,bool trimStrictCopies){
         dblui::GPUCost timing(c,dblui::GPUStage::Prepare,records!=0);
-        for(size_t i=0;i<(records+perChunk-1)/perChunk;++i){c->CopyResource(chunks[i].constants.Get(),chunks[i].writable.Get());if(chunks[i].strictUsed)c->CopyResource(chunks[i].strictConstants.Get(),chunks[i].strictWritable.Get());}
+        for(size_t i=0;i<(records+perChunk-1)/perChunk;++i){
+            auto& chunk=chunks[i];
+            c->CopyResource(chunk.constants.Get(),chunk.writable.Get());
+            if(!chunk.strictRecords)continue;
+            if(trimStrictCopies&&partialConstantCopies&&ranged&&chunk.strictRecords<perChunk){
+                const D3D11_BOX occupied{0,0,0,chunk.strictRecords*strictRows*16,1,1};
+                ranged->CopySubresourceRegion1(chunk.strictConstants.Get(),0,0,0,0,chunk.strictWritable.Get(),0,&occupied,0);
+            }else c->CopyResource(chunk.strictConstants.Get(),chunk.strictWritable.Get());
+        }
     }
 };

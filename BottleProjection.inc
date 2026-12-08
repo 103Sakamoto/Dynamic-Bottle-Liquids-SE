@@ -16,6 +16,12 @@ struct BottleProjection {
     bool ReceiverReaches(const RE::BSGeometry* body,uint64_t frame) const {
         return HasReceiverLight(frame)&&(receiverOrigin-body->world.translate).SqrLength()<receiverRadiusSquared;
     }
+    const RE::BSLight* PreviousMaskLight(uint64_t frame) const {
+        return frame>0&&receiverFrame==frame-1&&ShadowCount(frame-1)?receiverLight:nullptr;
+    }
+    bool PreviousMaskLightReaches(const RE::BSGeometry* body) const {
+        return (receiverOrigin-body->world.translate).SqrLength()<receiverRadiusSquared;
+    }
     void CaptureReceiverLight(ID3D11DeviceContext* ctx,uint64_t frame,const RE::BSLight* light,
                               RE::NiPoint3 origin,float radiusSquared,RE::NiPoint3 anchor){
         if(HasReceiverLight(frame))return;
@@ -140,8 +146,11 @@ struct BottleProjection {
         return maskFrame==frame&&maskCount?privateMask.srv.Get():nullptr;
     }
 
+    bool IsOpenMask(uint64_t frame) const { return ModifiedMask(frame)&&openMask; }
+    ID3D11ShaderResourceView* OpenReceiverLightView() const { return openReceiverView.Get(); }
+
     void BuildReceiverMask(ID3D11DeviceContext* ctx,uint64_t frame,ID3D11ShaderResourceView* original,
-                           std::span<const Caster* const> batch){
+                           std::span<const Caster* const> batch,bool openReceiver){
         if(maskFrame==frame||!maskMultiply||batch.empty()||!HasReceiverLight(frame))return;
         attemptedFrame=frame;
         waiting="Waiting for the shadow receiver depth";
@@ -182,7 +191,24 @@ struct BottleProjection {
             privateMask=std::move(replacement);
             maskSource=source;
         }
-        {
+        if(openReceiver){
+            if(!openReceiverView){
+                D3D11_BUFFER_DESC info{};
+                info.ByteWidth=sizeof(V4);
+                info.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                info.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+                info.StructureByteStride=sizeof(V4);
+                check(device->CreateBuffer(&info,nullptr,openReceiverBuffer.ReleaseAndGetAddressOf()));
+                D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                view.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;
+                view.Buffer.NumElements=1;
+                check(device->CreateShaderResourceView(openReceiverBuffer.Get(),&view,&openReceiverView));
+            }
+            const V4 light{receiverOrigin.x,receiverOrigin.y,receiverOrigin.z,std::sqrt(receiverRadiusSquared)};
+            ctx->UpdateSubresource(openReceiverBuffer.Get(),0,nullptr,&light,0,0);
+            const float white[]={1,1,1,1};
+            ctx->ClearRenderTargetView(privateMask.rt.Get(),white);
+        }else{
             dblui::GPUCost timing(ctx,dblui::GPUStage::MaskTextureCopy);
             ctx->CopyResource(privateMask.texture.Get(),source.Get());
         }
@@ -192,11 +218,12 @@ struct BottleProjection {
         localDonor=receiverWorld;
         lights={};
         maskFrame=frame;
+        openMask=openReceiver;
         maskCount=0;
         for(const auto* caster:batch){
             values=caster->data;
             values.screen=*viewport;
-            values.lighting={0,1,0,1};
+            values.lighting={0,openReceiver?2.f:1.f,0,1};
             const auto& transform=caster->body->world;
             const auto offset=transform.translate-receiverAnchor;
             const float position[]{offset.x,offset.y,offset.z};
@@ -462,6 +489,9 @@ private:
     ComPtr<ID3D11Texture2D> snapshot,currentDepthTexture,maskSource;
     ComPtr<ID3D11ShaderResourceView> snapshotView,currentDepth,shadow,receiverDepth;
     OpticalBuffers::Target privateMask;
+    bool openMask{};
+    ComPtr<ID3D11Buffer> openReceiverBuffer;
+    ComPtr<ID3D11ShaderResourceView> openReceiverView;
     struct CasterBatch {
         std::array<Caster,maxPerFrame> entries;
         uint64_t frame=~0ull;

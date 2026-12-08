@@ -10,14 +10,10 @@ namespace dblui {
 // GPU averages; zero-work frames count, partial/invalid frames never underreport.
 struct FrameCosts {
  struct Frame {std::array<unsigned,gpuStages> calls{};std::array<double,gpuStages> gpu{};unsigned pending=0;bool sealed=false,bad=false;
-#ifdef DBL_FRAMEWORK_UI
  struct Bottle {std::string profile;double ms=0;unsigned draws=0;};
  std::map<uintptr_t,Bottle> bottles;
-#endif
  };
-#ifdef DBL_FRAMEWORK_UI
  void (*onComplete)(uint64_t,const Frame&)=nullptr;
-#endif
  std::map<uint64_t,Frame> frames;
  uint64_t serial=0,cpuFrames=0,gpuFrames=0,droppedFrames=0;
  std::array<double,4> cpuCurrent{},cpuSum{},cpuPeak{};
@@ -35,9 +31,7 @@ struct FrameCosts {
   while(frames.size()>128){frames.erase(frames.begin());++droppedFrames;}
  }
  void Collect(){for(auto it=frames.begin();it!=frames.end();){auto& f=it->second;if(!f.sealed||f.pending){++it;continue;}if(f.bad)++droppedFrames;else{
-#ifdef DBL_FRAMEWORK_UI
  if(onComplete)onComplete(it->first,f);
-#endif
  lastComplete=std::max(lastComplete,it->first+1);double sum=0;++gpuFrames;for(unsigned i=0;i<gpuStages;++i){gpuCalls[i]+=f.calls[i];sum+=f.gpu[i];gpuSum[i]+=f.gpu[i];gpuPeak[i]=std::max(gpuPeak[i],f.gpu[i]);}gpuMax=std::max(gpuMax,sum);}it=frames.erase(it);}}
 };
 }

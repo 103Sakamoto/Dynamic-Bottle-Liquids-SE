@@ -17,11 +17,9 @@ thread_local ProjectionLightFrame projectionLightFrame;
 
 bool CanCheckNativeProjectionLights(){
     static const bool available=[](){
-        for(const auto* module:{L"CommunityShaders.dll",L"BottledShader.dll",L"BottledShaders.dll",
-                               L"OpenShaders.dll",L"ShadowLimitFix.dll",L"LightLimitFix.dll"}){
-            if(GetModuleHandleW(module))return false;
-        }
-        return true;
+        const auto frameworks=LoadedShaderFrameworks();
+        return std::none_of(frameworks.begin(),frameworks.end(),[](HMODULE module){return module!=nullptr;})&&
+            !GetModuleHandleW(L"ShadowLimitFix.dll")&&!GetModuleHandleW(L"LightLimitFix.dll");
     }();
     return available;
 }

@@ -59,7 +59,7 @@ void ApplySaved(const std::string& name,const VisualJson& values){
     target=std::move(result);
 }
 void ReadVisualDistances(const VisualJson& values,DistanceTuning& settings){
-    ApplyAcceptedSettings(settings);
+    settings=DistanceTuning{};
     for(size_t i=0;i<settings.names.size();++i){
         auto key=settings.names[i];if(!values.contains(key))continue;
         auto value=values.at(key).get<float>();
@@ -120,7 +120,6 @@ struct VisualMenuAPI {
     bool (*slide)(const char*,float*,float,float,const char*,int){};
     bool (*button)(const char*,Size){};
     bool (*header)(const char*,int){};
-    bool (*checkbox)(const char*,bool*){};
 } menu;
 void VisualPage(){
     try{
@@ -159,7 +158,7 @@ void VisualPage(){
 
             if(!p.nativeGlassPrototype||p.shieldWetParticles)slide("Glass highlights",1,0,4);
             slide("Transmission mip",p.visual.straight>=0?p.visual.straight:(p.nativeGlassPrototype?0:p.refractionMip),0,4,true);
-            if(!p.LiquidOpaque())slide("Refraction mip",p.visual.bent>0?p.visual.bent:std::max(2,p.refractionMip+1),2,5,true);
+            if(!selectedVisual->LiquidOpaque())slide("Refraction mip",p.visual.bent>0?p.visual.bent:std::max(2,p.refractionMip+1),2,5,true);
             else menu.text("Liquid refraction mip: inactive at 100% opacity.",nullptr);
             slide("Sun scattering",1,0,4);slide("Point scattering",1,0,4);slide("Backlighting",1,0,4);slide("Thickness shading",1,0,4);slide("Absorption",p.color.w,0,8);
         }
@@ -167,7 +166,7 @@ void VisualPage(){
             slide("Meniscus width",1,.1f,4);slide("Slosh",1,0,4);slide("Ripples",1,0,4);
             slide("Bubbles",1,0,1);slide("Foam",1,0,1);slide("Wet film",1,0,4);
         }
-        if(menu.header("Rendering tests",0)){
+        if(menu.header("Visibility and quality",0)){
             slide("Sample cap",float(dblui::TraceSampleCap()),12,192,true);
             slide("Show glass",1,0,1,true);slide("Show liquid",1,0,1,true);
         }
@@ -185,7 +184,6 @@ void VisualPage(){
 void RegisterVisualMenu(){
     auto dll=GetModuleHandleW(L"SKSEMenuFramework.dll");if(!dll)return;
     auto bind=[&](auto& fn,const char* name){fn=reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll,name));return fn!=nullptr;};
-    bind(menu.checkbox,"igCheckbox");
     void (*section)(const char*,void(*)()){};
     if(bind(section,"AddSectionItem")&&bind(menu.text,"igTextUnformatted")&&bind(menu.slide,"igSliderFloat")&&bind(menu.button,"igButton")&&bind(menu.header,"igCollapsingHeader_TreeNodeFlags"))
         section("Dynamic Bottle Liquids SE/Visual tuning",VisualPage);

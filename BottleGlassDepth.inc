@@ -1,12 +1,6 @@
-#ifdef DBL_DEVELOPMENT
-bool bottledGlassDepthTrial=false;
-#else
-constexpr bool bottledGlassDepthTrial=false;
-#endif
-
 // Scope glass compatibility to the actual world color and floating-point
 // depth/stencil views. The engine's main-depth slot may name a different view.
-bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx,bool requireNamedResource=false){
+bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx){
     if(ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
     ComPtr<ID3D11RenderTargetView> color;
     ComPtr<ID3D11DepthStencilView> depthView;
@@ -17,20 +11,18 @@ bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx,bool requireNamedResour
     static BottledDepthSource converted=BottledDepthSource::None;
     if(previous!=depthView){
         previous=depthView;
-        converted=IdentifyBottledDepth(*depthView.Get(),bottledGlassDepthTrial);
+        converted=IdentifyBottledDepth(*depthView.Get());
         if(converted!=BottledDepthSource::None){
-            static bool reportedResource=false,reportedView=false,reportedOverride=false;
+            static bool reportedResource=false,reportedView=false;
             const bool resource=converted==BottledDepthSource::NamedResource;
-            const bool view=converted==BottledDepthSource::NamedView;
-            bool& reported=resource?reportedResource:view?reportedView:reportedOverride;
+            bool& reported=resource?reportedResource:reportedView;
             if(!reported){
                 reported=true;
-                SKSE::log::info("[DBL-glass-depth] MAIN reverse-Z detection={}",resource?"named-resource":view?"named-view":"explicit-override");
+                SKSE::log::info("[DBL-glass-depth] MAIN reverse-Z detection={}",resource?"named-resource":"named-view");
             }
         }
     }
-    return converted==BottledDepthSource::NamedResource||converted==BottledDepthSource::NamedView||
-        (!requireNamedResource&&converted==BottledDepthSource::ExplicitOverride);
+    return converted!=BottledDepthSource::None;
 }
 
 bool IsNativeGlassColorPass(ID3D11DeviceContext* ctx){

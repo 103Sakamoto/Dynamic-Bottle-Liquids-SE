@@ -11,6 +11,7 @@ struct NativeGlassOrder {
     ComPtr<ID3D11RasterizerState> original, front;
     ID3D11DeviceContext* context=nullptr;
     bool active=false;
+    bool previewReplaced=false;
 
     template<class Draw>
     bool Begin(ID3D11DeviceContext* ctx,Draw draw,UINT count,UINT start,INT base,bool drawRear=true){

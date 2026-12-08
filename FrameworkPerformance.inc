@@ -60,6 +60,7 @@ struct Framework {
     void (*addText)(void*,HudPoint,unsigned,const char*,const char*){};
 } framework;
 
+
 bool registered=false, compactRequested=false;
 bool pageDrawn=false,keyDown=false;
 unsigned trackedBottles=0;
@@ -169,7 +170,7 @@ void RenderPage(){
     for(unsigned i=0;i<4;++i)line(std::format("{}: {:.3f} ms/frame",cpuNames[i],costs.cpuFrames?costs.cpuSum[i]/costs.cpuFrames:0));
     if(costs.Reliable())for(unsigned i=0;i<gpuStages;++i)line(std::format("GPU {}: {:.3f} ms/frame",gpuNames[i],costs.gpuSum[i]/costs.gpuFrames));
     for(unsigned i=0;i<7;++i)line(std::format("{}: {:.3f} avg / {:.3f} peak ms/update",nuka::SimulationStageNames[i],updates?sums[i]/updates:0,peaks[i]));
-    line(std::format("Rest pose cache: {} hits, {} solves",bottleDetails.restHits,bottleDetails.restBuilds));
+    line(std::format("Rest pose cache: {} hits, {} solves",restingHits,restingBuilds));
     line(std::format("GPU sample frames: {} complete, {} dropped",frame.gpuFrames,frame.droppedFrames));
 }
 void LogTimingSummary(){
@@ -241,6 +242,7 @@ template<class T> bool Bind(HMODULE module,T& target,const char* name){
 }
 }
 
+
 void RegisterFramework(){
     if(registered)return;
     auto module=GetModuleHandleW(L"SKSEMenuFramework.dll");
@@ -261,7 +263,7 @@ void RegisterFramework(){
     framework.section("Dynamic Bottle Liquids SE/Performance",RenderPage);
     registered=true;
 }
-void Present(IDXGISwapChain*,unsigned instances,bool){
+void Present(unsigned instances){
     if(!registered)return;
     if(!Enabled())return;
     trackedBottles=instances;

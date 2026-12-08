@@ -3,6 +3,7 @@ Texture2D<float> sceneDepth : register(t14);
 Texture2D<float4> levels : register(t13);
 SamplerState linearClamp : register(s15);
 #include "RefractionCamera.hlsli"
+#include "SceneViewport.hlsli"
 
 cbuffer Shell : register(b10) {
     float2 strength; float2 size;
@@ -18,10 +19,11 @@ float4 main(Pixel p):SV_Target {
     float facing=dot(n,p.localEye-p.local)>=0?1:-1;
     float3 smoothView=normalize(mul(p.viewBasis,n))*facing;
     float2 slope=smoothView.xy*strength.x;
-    float2 pixel=clamp(p.position.xy+4*slope*float2(1,-1),viewport.xy+.5,viewport.xy+viewport.zw-.5);
+    int4 bounds=SceneTexelBounds(viewport);
+    float2 pixel=clamp(p.position.xy+4*slope*float2(1,-1),bounds.xy+.5,bounds.zw+.5);
     int2 corner=int2(floor(pixel-.5));
     [unroll]for(int y=0;y<2;y++)[unroll]for(int x=0;x<2;x++)
-        if(depthSign*sceneDepth.Load(int3(clamp(corner+int2(x,y),0,int2(extent)-1),0))<depthSign*p.position.z-.00001)return scene.Load(int3(int2(p.position.xy),0));
+        if(depthSign*sceneDepth.Load(int3(clamp(corner+int2(x,y),bounds.xy,bounds.zw),0))<depthSign*p.position.z-.00001)return scene.Load(int3(int2(p.position.xy),0));
     if(strength.y>=1){
         uint mip=uint(strength.y)-1,w,h,count;levels.GetDimensions(mip,w,h,count);
         int2 start=int2(floor(pixel/extent*float2(w,h)-.5));bool safe=true;

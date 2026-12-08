@@ -118,7 +118,11 @@ ProjectionVertex VS(uint vertex:SV_VertexID) {
     output.position=float4(-2,-2,0,1);
     float best=0;
 #ifdef PROJECTION_MASK
-    if(!clusteredReceiver(best,output)){
+    if(Lighting.y==2){
+        float3 anchor=float3(NativeWorld[0].w,NativeWorld[1].w,NativeWorld[2].w);
+        considerLight(float4(ReceiverLightOffsetRadius.xyz+anchor,ReceiverLightOffsetRadius.w),1,0,false,
+                      best,output.light,output.colorAndChannel);
+    }else if(!clusteredReceiver(best,output)){
 #endif
     [loop]for(int i=0;i<min((int)Counts.x,7);++i){
         int channel=i<4&&i<(int)Counts.y?(int)BodyChannels[i]:-1;
@@ -356,10 +360,7 @@ float filteredBlockage(float3 light,float3 direction,float receiverDistance){
 #endif
 
 // The audit replay writes one outcome per covered pixel to a single-sample R8_UINT target.
-#ifdef MASK_FRAGMENT_AUDIT
-#define MASK_REJECT(reason) return reason
-uint PS(ProjectionVertex input) : SV_Target {
-#elif defined(PROJECTION_MASK)
+#if defined(PROJECTION_MASK)
 #define MASK_REJECT(reason) discard
 float4 PS(ProjectionVertex input) : SV_Target {
 #else
@@ -373,9 +374,6 @@ ProjectionColor PS(ProjectionVertex input) {
     float3 receiver=toLocal(p.xyz/max(p.w,1e-8));
 #ifdef PROJECTION_MASK
     if(depth>=Screen.w){MASK_REJECT(1);}
-#ifdef MASK_FRAGMENT_AUDIT
-    if(abs(CurrentDepth.Load(int3(pixel,0))-depth)>2e-6){MASK_REJECT(2);}
-#endif
     if(p.w<=0){MASK_REJECT(3);}
 #else
     if(depth>=Screen.w||abs(CurrentDepth.Load(int3(pixel,0))-depth)>2e-6||p.w<=0)discard;
@@ -409,11 +407,7 @@ ProjectionColor PS(ProjectionVertex input) {
     if(channel<0||channel>3){MASK_REJECT(6);}
     float blocked=filteredBlockage(light,direction,distanceFromLight);
     if(blocked<=0){MASK_REJECT(7);}
-#ifdef MASK_FRAGMENT_AUDIT
-    return 8+channel;
-#else
     return 1-blocked*(float4)(int4(0,1,2,3)==channel);
-#endif
 #else
     float3 center=float3(0,0,Body.w);
     float3 origin=light-center;

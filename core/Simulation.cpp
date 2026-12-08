@@ -25,19 +25,6 @@ static bool SurfacePairSeparated(float squaredDistance,float target){
     // original square root. The margin covers rounding of target*target.
     return squaredDistance>target*target*(1.f+4*std::numeric_limits<float>::epsilon());
 }
-#ifdef DBL_SURFACE_REFERENCE
-bool ValidateSurfaceShortcuts(const Constants& c){
-    std::vector<float> zs;
-    for(int i=0;i<c.ringCount;++i){float z=c.rings[i].x;zs.push_back(z);zs.push_back(std::nextafter(z,-std::numeric_limits<float>::infinity()));zs.push_back(std::nextafter(z,std::numeric_limits<float>::infinity()));}
-    zs.push_back(-std::numeric_limits<float>::infinity());zs.push_back(std::numeric_limits<float>::infinity());zs.push_back(std::numeric_limits<float>::quiet_NaN());
-    for(int initial=1;initial<c.ringCount;++initial)for(float z:zs){int hint=initial;float a=Radius(c,z),b=RadiusHinted(c,z,hint);if(std::memcmp(&a,&b,sizeof(float)))return false;}
-    for(int i=1;i<10000;++i){float target=i*.00037f;float d=target*target;
-        for(int j=0;j<12;++j)d=std::nextafter(d,0.f);
-        for(int j=0;j<24;++j){if(SurfacePairSeparated(d,target)&&!(std::sqrt(d)>=target))return false;d=std::nextafter(d,std::numeric_limits<float>::infinity());}
-    }
-    return true;
-}
-#endif
 static float CrossSection(const Constants& c,float x,float y){
     if(c.cavityPlanes[0].w<3)return std::hypot(x,y);
     float support=0;for(int i=0;i<int(c.cavityPlanes[0].w);++i)
@@ -62,9 +49,6 @@ static float MeniscusFromGeometry(const Constants& c,V4 g){
     float t=std::clamp(1.f-g.x/width,0.f,1.f);
     return height*t*t*t;
 }
-#ifdef DBL_MENISCUS_REFERENCE
-bool UseReferenceMeniscus=false;
-#endif
 void MakeSamples(Settings& s){
     ++s.sampleRevision;s.tunedSampleCache.clear();
     float slope=0,radial=1;
@@ -127,28 +111,11 @@ static float MeniscusHeightHinted(const Constants& c,Vec p,int& hint){
 static float WaveSum(float u,float v,float a,float b){return a*u+b*v+.35f*(std::abs(a)+std::abs(b))*u*v;}
 static float Wave(Vec p,float time,float amplitude,float secondary,float frequency,float medium,const Constants& c){if(c.tunedInfo.x>0)return TunedWave(c,p,amplitude,secondary,medium);if(amplitude==0&&secondary==0&&medium==0)return 0;return WaveSum(std::sin((.8f*p.x+.6f*p.y)*frequency+time*3),std::sin((-.48f*p.x+.64f*p.y+.6f*p.z)*frequency*1.73f-time*5.1f),amplitude,secondary)+medium*std::sin((.36f*p.x-.48f*p.y+.8f*p.z)*frequency*2.35f+time*4.2f+1.1f);}
 #include "SurfaceTuning.inc"
-#ifdef DBL_SURFACE_REFERENCE
-#include "../tests/ReferenceSurface.inc"
-#include "../tests/ReferenceSurface77.inc"
-bool UseReferenceFoam=false;
-bool UseReferenceGeometry=false;
-bool UseReferenceVolume=false;
-#endif
 static float WaveSlope(const Constants& c,float a,float b,float medium,float frequency){
     if(c.tunedInfo.x>0){float result=0,amplitudes[]={a,b,medium};for(int i=0;i<3;++i){auto k=c.tunedModes[i];float bound=std::abs(amplitudes[i]);if(i<2)bound+=c.tunedInfo.y*.35f*(std::abs(a)+std::abs(b));result+=bound*Length({k.x,k.y,k.z});}return result;}
     return (a+b*1.73f+.35f*(a+b)*2.73f+medium*2.35f)*frequency;
 }
 // Retain existing particles; no new shader resources or unbounded emission.
-#ifdef DBL_SURFACE_REFERENCE
-float FoamAttachmentError(const Constants& c,const SurfaceBubble& p){
-    Vec n{c.plane.x,c.plane.y,c.plane.z};
-    return std::abs(c.plane.w-Dot(p.position,n)+Wave(p.position,c.wave.z,c.wave.x*c.waveDetail.y,c.waveDetail.x*c.waveDetail.z,c.wave.y,c.wave.w,c)+MeniscusHeight(c,p.position)-p.radius*.65f);
-}
-float FoamWallClearance(const Constants& c,const SurfaceBubble& p){
-    float e=p.radius*1.3f;auto q=p.position;
-    return std::min({Radius(c,q.z-e),Radius(c,q.z),Radius(c,q.z+e)})-CrossSection(c,q.x,q.y)-e-.002f;
-}
-#endif
 static float SurfaceLifetime(const Settings& s,const SurfaceBubble& p){return p.lifetime>0?p.lifetime:s.surfaceLifetime;}
 static bool RetainSurfaceBubble(const Settings& s,Motion& m,Vec position,float radius){
     if(s.foamStrength<=0||s.intensity<=0||s.fill<=0||s.fill>=1||radius<=.001f||m.surfaceBubbles.size()>=m.bubbleLimits.foam)return false;
@@ -383,9 +350,6 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
     timer.End(0);
     bool cachedMeniscusGeometry=s.meniscusRingCount==c.ringCount&&s.sampleMeniscusGeometry.size()==s.samples.size()&&
         std::memcmp(s.meniscusRings.data(),c.rings,sizeof(c.rings))==0&&std::memcmp(s.meniscusPlanes.data(),c.cavityPlanes,sizeof(c.cavityPlanes))==0;
-#ifdef DBL_MENISCUS_REFERENCE
-    if(UseReferenceMeniscus)cachedMeniscusGeometry=false;
-#endif
     float height=m.solvedHeight;
     bool reuse=m.solvedRim==c.viscousSurface.x&&amplitude==0&&m.solvedAmplitude==0&&secondary==0&&m.solvedSecondary==0&&mediumWave==0&&m.solvedMedium==0&&s.fill==m.solvedFill&&
         normal.x==m.solvedNormal.x&&normal.y==m.solvedNormal.y&&normal.z==m.solvedNormal.z;
@@ -397,9 +361,6 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         float low=1e30f,high=-1e30f;double total=cachedTotal?s.sampleWeightTotal:0;
         const auto* basis=s.previewTuning?m.tunedSamples.get():nullptr;
         bool cachedProjection=basis&&std::memcmp(&basis->projectionNormal,&normal,sizeof(normal))==0;
-#ifdef DBL_SURFACE_REFERENCE
-        if(UseReferenceGeometry){cachedTotal=false;total=0;cachedProjection=false;}
-#endif
         const auto* primaryBasis=basis?basis->primarySecondary.data():nullptr;
         const auto* mediumBasis=basis?basis->medium.data():nullptr;
         bool cachedWave=!s.previewTuning&&s.sampleWaveBasis.size()==s.samples.size()&&s.sampleMediumBasis.size()==s.samples.size()&&s.sampleWaveFrequency==s.waveFrequency;
@@ -434,9 +395,6 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
                 float binLow=origin+bin*width,binHigh=binLow+width;
                 float margin=16*std::numeric_limits<float>::epsilon()*std::max({std::abs(origin),std::abs(high),std::abs(width),1.f});
                 selectedEnd=std::partition(values.begin(),values.end(),[&](const auto& p){
-#ifdef DBL_SURFACE_REFERENCE
-                    if(!UseReferenceVolume)
-#endif
                     if(p.first<binLow-margin||p.first>binHigh+margin)return false;
                     return std::clamp(int((p.first-origin)/width),0,255)==bin;
                 });
@@ -460,9 +418,6 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         const auto* wallBasis=s.previewTuning&&cachedWall?m.tunedSamples.get():nullptr;
         bool cachedWallProjection=wallBasis&&wallBasis->wallDots.size()==256&&std::memcmp(&wallBasis->projectionNormal,&normal,sizeof(normal))==0;
         bool cachedTunedPhase=wallBasis&&wallBasis->wallPhases.size()==256;
-#ifdef DBL_SURFACE_REFERENCE
-        if(UseReferenceGeometry){cachedWallProjection=false;cachedTunedPhase=false;}
-#endif
         bool cachedPhase=!s.previewTuning&&cachedWall && s.wetPhases.size()==256 && s.wetFrequency==s.waveFrequency;
         bool reuseWall=reuse&&m.wetGeometryValid&&m.wetGeometryRingCount==c.ringCount&&
             std::memcmp(m.wetGeometryRings.data(),c.rings,sizeof(c.rings))==0&&
@@ -510,11 +465,6 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
     ShakingBubbles(s,m,c,acceleration,up,dt,detail);
     timer.End(3);
     const BubbleFlow bubbleFlow(c,m,up,acceleration);
-#ifdef DBL_SURFACE_REFERENCE
-    if(UseReferenceFoam){
-#include "../tests/ReferenceFoam76.inc"
-    }else
-#endif
     {
     if(!detail||s.foamStrength<=0||s.intensity<=0||s.fill<=0||s.fill>=1)m.surfaceBubbles.clear();
     // Pop expired cells before neighbour separation. Survivors use only the

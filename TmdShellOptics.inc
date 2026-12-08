@@ -15,7 +15,7 @@ void DrawShellTransmission(ID3D11DeviceContext* ctx,UINT count,UINT start,INT ba
     if(mip>0){
         snapshot.blur.invalidate();
         try{snapshot.blur.buildUnsafe(ctx,snapshot.colorView.Get(),snapshot.sampledDepth(),snapshot.color.Get(),snapshot.width,snapshot.height,
-                                      camera,UINT(mip));}
+                                      area,camera,UINT(mip));}
         catch(const std::exception&){mip=0;}
     }
     const TmdShellConstants values{{bend,float(mip),snapshot.blur.reverse?-info.y:info.y,info.z},

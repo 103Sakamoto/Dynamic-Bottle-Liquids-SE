@@ -27,26 +27,6 @@ static bool SectionSeparated(const CavitySection& box,Vec n,float h){
     float margin=16*std::numeric_limits<float>::epsilon()*std::max(magnitude,1.f);
     return h<Dot(a,n)-margin||h>Dot(b,n)+margin;
 }
-#ifdef DBL_SURFACE_REFERENCE
-bool ValidateSectionBounds(const Settings& s){
-    size_t end=0;
-    for(const auto& box:s.cavitySections){if(box.begin!=end||box.end>s.cavityEdges.size()||box.end<box.begin)return false;end=box.end;}
-    if(end!=s.cavityEdges.size())return false;
-    for(int i=0;i<256;++i){float a=i*.137f;Vec n=Normalize({std::sin(a),std::cos(a*.73f),std::cos(a)});
-        if(i%6==0)n={0,0,1};if(i%6==1)n={0,0,-1};if(i%6==2)n={1,0,0};
-        for(const auto& box:s.cavitySections){float low=1e30f,high=-1e30f;
-            for(size_t k=box.begin;k<box.end;++k){float h=Dot(s.cavityEdges[k],n);low=std::min(low,h);high=std::max(high,h);}
-            for(float h:{low,high,(low+high)*.5f,std::nextafter(low,-INFINITY),std::nextafter(high,INFINITY),low-.001f,high+.001f,low-100.f,high+100.f}){
-                if(!SectionSeparated(box,n,h))continue;
-                bool negative=true,positive=true;
-                for(size_t k=box.begin;k<box.end;++k){float d=Dot(s.cavityEdges[k],n)-h;negative&=d<0;positive&=d>0;}
-                if(!negative&&!positive)return false;
-            }
-        }
-    }
-    return true;
-}
-#endif
 SurfaceSection MeasureSurface(const Settings& s,Vec normal,float fill,Vec previousU){
     SurfaceSection out;out.normal=Normalize(normal);out.u=previousU-out.normal*Dot(previousU,out.normal);
     if(Length(out.u)<.05f){Vec axis=std::abs(out.normal.x)<.8f?Vec{1,0,0}:Vec{0,1,0};out.u=axis-out.normal*Dot(axis,out.normal);}
