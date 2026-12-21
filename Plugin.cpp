@@ -34,6 +34,7 @@
 #include "ProjectionLightChecks.h"
 #include "SoftParticleReplay.h"
 #include "RefractionViewport.h"
+#include "CompatibilityPolicy.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -52,6 +53,15 @@ std::array<HMODULE,4> LoadedShaderFrameworks(){
         GetModuleHandleW(L"BottledShader.dll"),GetModuleHandleW(L"OpenShaders.dll")};
 }
 #include "VisualValues.h"
+bool legacyConflictDetected=false;
+bool legacyConflictNotified=false;
+dbl::RuntimeCompatibilityPolicy runtimeCompat;
+dbl::ActiveBottleBudget activeBottleBudget;
+std::atomic<DWORD> renderThreadId{0};
+bool IsRenderThread() noexcept {
+    const DWORD owner=renderThreadId.load(std::memory_order_relaxed);
+    return !owner||::GetCurrentThreadId()==owner;
+}
 struct Profile { VisualValues visual; float designedFill=0;double designedHeight=0; nuka::Settings settings; V4 color; UINT indices; nuka::Constants distant{};
     float glassOpacity=.40f,nativeFrontGlassOpacity=0,liquidAlphaOverride=0,liquidPointLightScattering=1,liquidInteriorPointLightScattering=1;
     bool shieldWetParticles=false,liquidOnly=false,nativeGlassPrototype=false,nativeLiquidDepth=false;
@@ -61,7 +71,8 @@ struct Profile { VisualValues visual; float designedFill=0;double designedHeight
     bool nativeLiquidGlow=false; bool colorlessGlass=false,neutralGlassTint=false,clearGlassDiffuse=false; int refractionMip=0; float liquidTexture=0; bool liquidNativeUV=false,liquidTextureTint=false,liquidTextureUnmirrored=false; V4 emissionColor{}; float liquidEmission=0,glassRefractionScale=1; bool independentLiquidAnimation=false,bulkLiquidTexture=false; std::array<double,2> liquidScrollRate{}; V4 liquidTextureRect{0,0,1,1}; V4 rusticMapping{}; };
 std::unordered_map<std::string,Profile,ProfileNameHash,std::equal_to<>> profiles;
 struct Instance { LiquidTextureSlosh textureSlosh; LiquidTextureAnimation liquidScroll; RE::NiPointer<RE::BSGeometry> owner; nuka::Motion motion; BubbleMotion emission; TranslationMotion translation; Vec position{}; double time{}; uint64_t frame=~0ull,nativeGlassFrame=~0ull; nuka::Constants constants; bool distant=false; SimulationSchedule schedule; LiquidPose previous{}; Vec observedUp{},observedRight{};
-    uint64_t inventoryGlassFrame=~0ull;
+    uint64_t inventoryGlassFrame=~0ull,nativeGlassInventoryFrame=~0ull,nativeGlassAuxFrame=~0ull;
+    const void* nativeGlassAuxTarget=nullptr;
     nuka::BubbleBudgetRequest bubbleRequest;
     nuka::BubbleLimits bubbleQuota{0,0,0};uint64_t bubbleSeen=~0ull;
     uint64_t projectionSeen=~0ull;float projectionDistance{};
@@ -186,8 +197,7 @@ ComPtr<ID3D11DeviceContext1> cachedImmediateCtx1;
 ID3D11DeviceContext1* ExtendedContext(ID3D11DeviceContext* ctx){
     if(cachedImmediateCtx.Get()!=ctx){
         cachedImmediateCtx=ctx;
-        cachedImmediateCtx1.Reset();
-        if(ctx)ctx->QueryInterface(IID_PPV_ARGS(&cachedImmediateCtx1));
+        dbl::native_d3d11::QueryExtendedContext(ctx,cachedImmediateCtx1.ReleaseAndGetAddressOf());
     }
     return cachedImmediateCtx1.Get();
 }
@@ -793,7 +803,7 @@ void CaptureFitting(ID3D11DeviceContext* ctx,const RE::BSGeometry* bottle,RE::BS
     if(!renderer||!shadow||shadow.Get()!=reinterpret_cast<ID3D11ShaderResourceView*>(renderer->renderTargets[RE::RENDER_TARGET::kSHADOW_MASK].SRV))return;
     auto* prop=GeometryLightingProperty(geometry);
     if(!prop)return;
-    ComPtr<ID3D11DeviceContext1> cx;ctx->QueryInterface(IID_PPV_ARGS(&cx));
+    auto* cx=ExtendedContext(ctx);
     ComPtr<ID3D11Buffer> src;
     UINT first=0,count=0;
     if(cx)cx->PSGetConstantBuffers1(2,1,&src,&first,&count);
@@ -1011,12 +1021,16 @@ const RE::BSLight* SingleProjectionPointLight(const RE::BSRenderPass& pass);
 
 void DrawNativeOpaqueShadow(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base){
     if(!utilityPass)return;
+    if(!runtimeCompat.AllowForeignPassProjection()||!nearbyProjections.front().body){
+        utilityPass=nullptr;
+        utilityBuffers={};
+        return;
+    }
     if(!utilityBuffers.Matches(ctx,count)){
         utilityPass=nullptr;
         utilityBuffers={};
         return;
     }
-    if(!nearbyProjections.front().body)return;
     const auto& fitting=*utilityPass->geometry;
     if(!fitting.parent)return;
     for(const auto& candidate:nearbyProjections){
@@ -1225,7 +1239,7 @@ struct BottleReceiverMaskBinding {
 void PrepareBottleProjection(ID3D11DeviceContext* ctx,const RE::BSGeometry* g,const Profile& profile,
                              const GPU& gpu,const NativeConstantSlice* reflection,bool reflectionShadowed,
                              const RE::BSLight* point,SceneSnapshot* freshCapture){
-    if(!ProjectionTargets(g)||gpu.bounds.w<2)return;
+    if(!runtimeCompat.AllowForeignPassProjection()||!ProjectionTargets(g)||gpu.bounds.w<2)return;
     // Use the full cavity profile for the shadow, including the shoulder and
     // neck. Its wide section only determines where to focus the caustic.
     const float radius=gpu.bounds.z;
@@ -1291,23 +1305,18 @@ void PrepareBottleProjection(ID3D11DeviceContext* ctx,const RE::BSGeometry* g,co
 bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassOrder& glassOrder) {
     if(!active||!profile)return false;
     auto* g=active->geometry;
-    if(!vs||count!=profile->indices){
-        return false;
-    }
+    if(!vs||count!=profile->indices)return false;
     ForwardBindings native;bool captured=forwardDraws.enabled&&forwardDraws.optimized;
     ComPtr<ID3D11Buffer> vb,geometry,perFrame; UINT stride{},offset{};
-    if(captured){native.read(ctx,forwardDraws.cachedContext.Get()==ctx?forwardDraws.extended.Get():nullptr,true);stride=native.stride;geometry=native.vsCB[1];perFrame=native.vsCB[2];}
+    if(captured){native.read(ctx,true);stride=native.stride;geometry=native.vsCB[1];perFrame=native.vsCB[2];}
     else {ctx->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
         ctx->VSGetConstantBuffers(2,1,&geometry);ctx->VSGetConstantBuffers(12,1,&perFrame);}
-    if((stride!=32&&!(profile->nativeGlassPrototype&&stride==28))||!geometry||!perFrame){
-        return false;
-    }
+    if((stride!=32&&!(profile->nativeGlassPrototype&&stride==28))||!geometry||!perFrame)return false;
     D3D11_RENDER_TARGET_VIEW_DESC lodDesc{};ComPtr<ID3D11RenderTargetView> primaryView;
     bool immediateTargets=true,hdrWorldLayout=false;
     if(profile->nativeGlassPrototype){
-        if(!NativeGlassBinding::Eligible(ctx,lodDesc,profile->authoredGlass,primaryView.GetAddressOf())){
-            return false;
-        }
+        if(!NativeGlassBinding::Eligible(ctx,lodDesc,profile->authoredGlass,primaryView.GetAddressOf()))return false;
+        if(!IsBlendableColorFormat(lodDesc.Format))return false;
     }else{
         immediateTargets=supportedTargets(ctx,&lodDesc,primaryView.GetAddressOf(),true,&hdrWorldLayout);
     }
@@ -1334,7 +1343,12 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
     }
     auto& inst=instances[g]; inst.owner.reset(g); inst.lastActiveUnpaused=unpausedClock;
     const bool clearInventoryGlass=inventoryPreview&&profile->neutralGlassTint;
-    if(profile->nativeGlassPrototype&&inst.nativeGlassFrame==frame){
+    // Deduplicate native-glass liquid per pass domain so an ENB reflection or
+    // auxiliary pass can never latch nativeGlassFrame and skip the kMAIN world draw.
+    const bool sameNativePass=mainScene?(inst.nativeGlassFrame==frame)
+        :(inventoryPreview?(inst.nativeGlassInventoryFrame==frame)
+                          :(inst.nativeGlassAuxFrame==frame&&inst.nativeGlassAuxTarget==primaryView.Get()));
+    if(profile->nativeGlassPrototype&&sameNativePass){
         glassOrder.previewReplaced=clearInventoryGlass&&inst.inventoryGlassFrame==frame&&IsNativeGlassColorPass(ctx);
         return glassOrder.previewReplaced;
     }
@@ -1366,6 +1380,13 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
     }
     bool preview=!worldDistance;
     const bool isHeld=preview||GrabbedBottle(g);
+    if(worldDistance){
+        const unsigned maxActive=dblui::MaxActiveBottles();
+        if(maxActive>0){
+            activeBottleBudget.Observe(g,lodDistance,isHeld);
+            if(!activeBottleBudget.Allows(g,isHeld,maxActive))return false;
+        }
+    }
     float budgetRadius=std::max(g->worldBound.radius,profile->settings.base.rings[0].z*t.scale);
     float pixels=preview||lodDistance<=budgetRadius?1024:2*budgetRadius/std::max(lodDistance-budgetRadius,.001f)*bubblePixelScale;
     const auto& settings=profile->settings;
@@ -1543,7 +1564,6 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
     const bool replayNow=!immediateTargets&&reverseWorld&&opticalBuffers.boundaryMissing;
     NativeConstantSlice glassColor;
     const NativeConstantSlice* pendingGlassColor=nullptr;
-    ComPtr<ID3D11DeviceContext1> glassContext;
     bool bindLiveGlassColor=false;
     bool previewRefraction=false;
     const bool clusteredLighting=worldDistance&&gpu.glass.w>=1&&effectWeights[13]>0;
@@ -1565,9 +1585,7 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
     const bool checkWorldLighting=worldDistance&&gpu.glass.w>=1&&(unsigned(gpu.eye.w)&8u);
     const bool needGlassColor=frameworkMainScene;
     if(GlassSceneColor::layout.flag&&(checkWorldLighting||needGlassColor)){
-        glassContext=native.extended;
-        if(!glassContext)ctx->QueryInterface(IID_PPV_ARGS(&glassContext));
-        if(GlassSceneColor::Read(ctx,glassContext.Get(),glassColor)){
+        if(GlassSceneColor::Read(ctx,ExtendedContext(ctx),glassColor)){
             if(checkWorldLighting)gpu.eye.w=float(unsigned(gpu.eye.w)&~8u);
             if(needGlassColor){
                 const bool replay=lateDraw&&forwardDraws.enabled;
@@ -1602,9 +1620,7 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
         // The native UI pass expects display-encoded color. Keep it separate
         // from the world exposure flags and the verified refraction path.
         if(!previewRefraction&&gpu.glass.w>=1&&GlassSceneColor::layout.flag==128){
-            glassContext=native.extended;
-            if(!glassContext)ctx->QueryInterface(IID_PPV_ARGS(&glassContext));
-            bindLiveGlassColor=GlassSceneColor::Read(ctx,glassContext.Get(),glassColor);
+            bindLiveGlassColor=GlassSceneColor::Read(ctx,ExtendedContext(ctx),glassColor);
             if(bindLiveGlassColor)gpu.eye.w=float(unsigned(gpu.eye.w)|GlassSceneColor::inventoryOutputFlag);
         }
     }
@@ -1697,7 +1713,7 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
                        rot[0][1]*(rot[1][0]*rot[2][2]-rot[1][2]*rot[2][0])+
                        rot[0][2]*(rot[1][0]*rot[2][1]-rot[1][1]*rot[2][0]);
     const bool cameraOutsideShell=worldDistance&&rotDet>0.f&&lodDistance>budgetRadius*1.25f;
-    auto* selectedBottleRS=SelectBottleRasterState(ctx,cameraOutsideShell);
+    auto* selectedBottleRS=runtimeCompat.AllowFrontFaceCulling()?SelectBottleRasterState(ctx,cameraOutsideShell):raster.Get();
     if(lateDraw&&forwardDraws.enabled&&forwardDraws.optimized){
         // No temporary graphics-state substitution and no extra copy of our own
         // constant buffer. Capture native bindings before touching the pipeline.
@@ -1706,7 +1722,7 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
         if(!replayNow)forwardDraws.recordScreenBounds(g->worldBound,opticalBuffers.producerViewport.Width,opticalBuffers.producerViewport.Height);
         ++opticalBuffers.draws;
         if(replayNow){
-            try{opticalBuffers.replayPreparedForward();}
+            try{opticalBuffers.replayPreparedForward(nullptr,runtimeCompat.AllowPartialColorCopy());}
             catch(...){opticalBuffers.reset();throw;}
             return true;
         }
@@ -1721,12 +1737,14 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
     }
     ID3D11Buffer* boundBottleBuffer=buffer.Get();
     UINT bottleSliceFirst=0,bottleSliceCount=0;
-    if(!bottleArena.write(ctx,knownCtx1,frame,&gpu,sizeof(gpu),boundBottleBuffer,bottleSliceFirst,bottleSliceCount)){
+    if(!runtimeCompat.AllowConstantArena()||
+       !bottleArena.write(ctx,knownCtx1,frame,&gpu,sizeof(gpu),boundBottleBuffer,bottleSliceFirst,bottleSliceCount)){
         D3D11_MAPPED_SUBRESOURCE map{}; if(FAILED(ctx->Map(buffer.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map)))return false;
         memcpy(map.pData,&gpu,sizeof(gpu));ctx->Unmap(buffer.Get(),0);
     }
     struct ImmediatePipelineGuard {
         ID3D11DeviceContext* ctx;
+        bool queryClasses;
         ComPtr<ID3D11VertexShader> ov;ComPtr<ID3D11PixelShader> op;ComPtr<ID3D11GeometryShader> og;
         ComPtr<ID3D11HullShader> oh;ComPtr<ID3D11DomainShader> ods;
         ID3D11ClassInstance* ovc[D3D11_SHADER_MAX_INTERFACES]{},*opc[D3D11_SHADER_MAX_INTERFACES]{},*ogc[D3D11_SHADER_MAX_INTERFACES]{};
@@ -1737,16 +1755,28 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
         ComPtr<ID3D11Predicate> opred;BOOL opredVal=FALSE;
         ComPtr<ID3D11BlendState> obl;ComPtr<ID3D11DepthStencilState> od;ComPtr<ID3D11RasterizerState> ors;
         FLOAT factors[4]{};UINT mask{},stencil{};
-        explicit ImmediatePipelineGuard(ID3D11DeviceContext* c):ctx(c){
-            ctx->VSGetShader(&ov,ovc,&ovn);ctx->PSGetShader(&op,opc,&opn);ctx->GSGetShader(&og,ogc,&ogn);
-            ctx->HSGetShader(&oh,ohc,&ohn);ctx->DSGetShader(&ods,odsc,&odsn);
+        explicit ImmediatePipelineGuard(ID3D11DeviceContext* c,bool allowClassQueries):ctx(c),queryClasses(allowClassQueries){
+            auto sanitize=[](ID3D11ClassInstance* const* arr,UINT& n){
+                if(n>D3D11_SHADER_MAX_INTERFACES||(n&&!arr[0]))n=0;
+            };
+            if(queryClasses){
+                ctx->VSGetShader(&ov,ovc,&ovn);ctx->PSGetShader(&op,opc,&opn);ctx->GSGetShader(&og,ogc,&ogn);
+                ctx->HSGetShader(&oh,ohc,&ohn);ctx->DSGetShader(&ods,odsc,&odsn);
+                sanitize(ovc,ovn);sanitize(opc,opn);sanitize(ogc,ogn);sanitize(ohc,ohn);sanitize(odsc,odsn);
+            }else{
+                ovn=opn=ogn=ohn=odsn=0;
+                ctx->VSGetShader(&ov,nullptr,nullptr);ctx->PSGetShader(&op,nullptr,nullptr);ctx->GSGetShader(&og,nullptr,nullptr);
+                ctx->HSGetShader(&oh,nullptr,nullptr);ctx->DSGetShader(&ods,nullptr,nullptr);
+            }
             ctx->IAGetInputLayout(&ol);ctx->IAGetPrimitiveTopology(&ot);ctx->GetPredication(&opred,&opredVal);
             ctx->OMGetBlendState(&obl,factors,&mask);ctx->OMGetDepthStencilState(&od,&stencil);ctx->RSGetState(&ors);
         }
         ~ImmediatePipelineGuard(){
-            ctx->VSSetShader(ov.Get(),ovc,ovn);ctx->PSSetShader(op.Get(),opc,opn);ctx->GSSetShader(og.Get(),ogc,ogn);
-            ctx->HSSetShader(oh.Get(),ohc,ohn);ctx->DSSetShader(ods.Get(),odsc,odsn);
-            ctx->IASetInputLayout(ol.Get());ctx->IASetPrimitiveTopology(ot);ctx->SetPredication(opred.Get(),opredVal);
+            ctx->VSSetShader(ov.Get(),ovn?ovc:nullptr,ovn);ctx->PSSetShader(op.Get(),opn?opc:nullptr,opn);ctx->GSSetShader(og.Get(),ogn?ogc:nullptr,ogn);
+            ctx->HSSetShader(oh.Get(),ohn?ohc:nullptr,ohn);ctx->DSSetShader(ods.Get(),odsn?odsc:nullptr,odsn);
+            ctx->IASetInputLayout(ol.Get());
+            if(ot!=D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED)ctx->IASetPrimitiveTopology(ot);
+            ctx->SetPredication(opred.Get(),opredVal);
             ctx->OMSetBlendState(obl.Get(),factors,mask);ctx->OMSetDepthStencilState(od.Get(),stencil);ctx->RSSetState(ors.Get());
             for(UINT i=0;i<ovn;++i)if(ovc[i])ovc[i]->Release();
             for(UINT i=0;i<opn;++i)if(opc[i])opc[i]->Release();
@@ -1754,7 +1784,7 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
             for(UINT i=0;i<ohn;++i)if(ohc[i])ohc[i]->Release();
             for(UINT i=0;i<odsn;++i)if(odsc[i])odsc[i]->Release();
         }
-    } immediatePipelineGuard(ctx);
+    } immediatePipelineGuard(ctx,runtimeCompat.AllowShaderClassInstanceQueries());
     // Split direct liquid draws in two-sided native glass.
     // Submit the rear shell with its untouched engine bindings before liquid.
     // TMD's translucent shell leaves depth open for particles drawn after wine.
@@ -1815,11 +1845,11 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(activePS,nullptr,0);ctx->IASetInputLayout(layout.Get());
     BottleConstantBinding bottleConstants(ctx,knownCtx1,boundBottleBuffer,bottleSliceFirst,bottleSliceCount);
-    GlassSceneColor::Binding glassColorBinding(ctx,glassContext?glassContext.Get():knownCtx1,bindLiveGlassColor?&glassColor:nullptr);
+    GlassSceneColor::Binding glassColorBinding(ctx,knownCtx1,bindLiveGlassColor?&glassColor:nullptr);
     RefractionCameraBinding cameraBinding(ctx,gpu.refraction.x>=3&&!previewRefraction?&refractionCamera:nullptr,false);
     ctx->OMSetBlendState(blend.Get(),nullptr,~0u);
     auto* liquidRS=selectedBottleRS;
-    if(cameraOutsideShell&&glassOrder.active&&profile->DirectNativeLiquid()&&glassOrder.front)
+    if(runtimeCompat.AllowFrontFaceCulling()&&cameraOutsideShell&&glassOrder.active&&profile->DirectNativeLiquid()&&glassOrder.front)
         liquidRS=glassOrder.front.Get();
     ctx->OMSetDepthStencilState(writeLiquidDepth?liquidDepthWrite.Get():depth.Get(),0);ctx->RSSetState(liquidRS);
     RippleTexture::Binding rippleBinding(ctx,rippleTexture);
@@ -1839,21 +1869,21 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
             if(bound){auto* view=previous.Get();context->PSSetShaderResources(sunShadowSlot,1,&view);}
         }
     } restoreSunShadow(ctx,native.sunShadow.Get());
-    CSLightingRestore restoreCS(ctx,useLiveCS,knownCtx1);
+    CSLightingRestore restoreCS(ctx,useLiveCS);
     if(useLiveCS)communityLighting.bind(ctx,knownCtx1,liveCS);
     struct FittingGuard {
         ID3D11DeviceContext* ctx;
-        ComPtr<ID3D11DeviceContext1> fittingContext;
+        ID3D11DeviceContext1* fittingContext=nullptr;
         NativeConstantSlice oldFitting;
         ComPtr<ID3D11Buffer> oldPose;UINT oldPoseFirst=0,oldPoseCount=0;
         bool active=false,poseBound=false;
-        FittingGuard(ID3D11DeviceContext* c,ID3D11DeviceContext1* known,const NativeConstantSlice* borrowed,const FittingSample* sample)
-            :ctx(c),fittingContext(known),active(borrowed||sample){
+        FittingGuard(ID3D11DeviceContext* c,const NativeConstantSlice* borrowed,const FittingSample* sample)
+            :ctx(c),active(borrowed||sample){
             if(!active)return;
-            if(!fittingContext)ctx->QueryInterface(IID_PPV_ARGS(&fittingContext));
-            oldFitting.Read(ctx,fittingContext.Get(),false,7);
-            if(borrowed)borrowed->Bind(ctx,fittingContext.Get(),false,7);
-            else NativeConstantSlice{sample->lighting,sample->first,sample->count}.Bind(ctx,fittingContext.Get(),false,7);
+            fittingContext=ExtendedContext(ctx);
+            oldFitting.Read(ctx,fittingContext,false,7);
+            if(borrowed)borrowed->Bind(ctx,fittingContext,false,7);
+            else NativeConstantSlice{sample->lighting,sample->first,sample->count}.Bind(ctx,fittingContext,false,7);
             if(!borrowed&&sample->pose){
                 auto* pose=sample->pose.Get();
                 if(fittingContext){
@@ -1870,12 +1900,16 @@ bool render(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base,NativeGlassO
                 if(fittingContext)fittingContext->PSSetConstantBuffers1(8,1,&pose,&oldPoseFirst,&oldPoseCount);
                 else ctx->PSSetConstantBuffers(8,1,&pose);
             }
-            oldFitting.Bind(ctx,fittingContext.Get(),false,7);
+            oldFitting.Bind(ctx,fittingContext,false,7);
         }
-    } fittingGuard(ctx,native.extended.Get(),borrowedLight,fitting);
+    } fittingGuard(ctx,borrowedLight,fitting);
     if(lateDraw)opticalBuffers.produce(ctx,oldDraw,count,start,base,nullptr,g->name.c_str(),reinterpret_cast<uintptr_t>(g));
     else {dblui::GPUCost timing(ctx,dblui::GPUStage::Draw);dblui::LabelDraw(timing.token,g->name.c_str(),reinterpret_cast<uintptr_t>(g));oldDraw(ctx,count,start,base);}
-    if(profile->nativeGlassPrototype)inst.nativeGlassFrame=frame;
+    if(profile->nativeGlassPrototype){
+        if(mainScene)inst.nativeGlassFrame=frame;
+        else if(inventoryPreview)inst.nativeGlassInventoryFrame=frame;
+        else {inst.nativeGlassAuxFrame=frame;inst.nativeGlassAuxTarget=primaryView.Get();}
+    }
     if(previewNativeGlass)inst.inventoryGlassFrame=frame;
     glassOrder.previewReplaced=previewNativeGlass;
     return true;
@@ -1972,13 +2006,14 @@ bool QueueTmdReflection(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base)
     return captured||!visible;
 }
 __declspec(noinline) void STDMETHODCALLTYPE draw(ID3D11DeviceContext* ctx,UINT count,UINT start,INT base) {
-    if(!ctx||tmdReflections.IsRecording()||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE){
+    if(!ctx||tmdReflections.IsRecording()||!IsRenderThread()||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE){
         if(ctx)oldDraw(ctx,count,start,base);
         return;
     }
     DrainSceneReset();
     // Use the live D3D bindings. Lighting geometry tags can outlive their draw.
-    opticalBuffers.replayBeforeSoftParticles(ctx,frame);
+    opticalBuffers.replayBeforeSoftParticles(ctx,frame,
+        runtimeCompat.AllowEarlySoftParticleReplay(),runtimeCompat.AllowPartialColorCopy());
     DrawNativeOpaqueShadow(ctx,count,start,base);
     if(tmdReflectionBody){
         bool handledReflection=false;
@@ -2005,7 +2040,7 @@ __declspec(noinline) void STDMETHODCALLTYPE draw(ID3D11DeviceContext* ctx,UINT c
         // Keep every rejection timed, but avoid entering the large renderer
         // stack frame for unrelated engine draws. Native draw time stays out.
         dblui::CPUCost cpuCost(dblui::CPUStage::Bottles);
-        const bool registered=!elSopaFittings.empty()&&CaptureSubmittedFitting(ctx,count);
+        const bool registered=setupGeometry&&!elSopaFittings.empty()&&CaptureSubmittedFitting(ctx,count);
         if(!registered&&fittingBottle){
             auto* bottle=fittingBottle;
             auto* geom=fittingGeometry;
@@ -2018,11 +2053,8 @@ __declspec(noinline) void STDMETHODCALLTYPE draw(ID3D11DeviceContext* ctx,UINT c
             }
         }
         if(active&&profile){
-            if(activeBuffers.Matches(ctx,count)){
-                handled=TryRenderBottle(ctx,count,start,base,glassOrder);
-            }else{
-                ClearLightingPassTags();
-            }
+            if(activeBuffers.Matches(ctx,count))handled=TryRenderBottle(ctx,count,start,base,glassOrder);
+            else ClearLightingPassTags();
         }
     }
     if(handled&&glassOrder.previewReplaced)return;
@@ -2051,7 +2083,7 @@ __declspec(noinline) void STDMETHODCALLTYPE draw(ID3D11DeviceContext* ctx,UINT c
         // Fitting capture verifies the engine's original mask. Substitute the
         // projected mask only when the native receiver is about to draw.
         const RE::BSRenderPass* receiverPass=nullptr;
-        if(!active&&!tmdReflectionBody&&projectionReceiverPass){
+        if(runtimeCompat.AllowForeignPassProjection()&&!active&&!tmdReflectionBody&&projectionReceiverPass){
             if(projectionReceiverBuffers.Matches(ctx,count))receiverPass=projectionReceiverPass;
             else{projectionReceiverPass=nullptr;projectionReceiverBuffers={};}
         }
@@ -2181,6 +2213,7 @@ void DrainSceneReset(){
         if(appliedGlobalResetEpoch.load(std::memory_order_relaxed)!=targetEpoch){
             ResetVisualSelection();
             instances.clear();
+            activeBottleBudget.Reset();
             nearbyProjections={};
             projectionLightFrame={};
             livePointLights.Reset();
@@ -2196,6 +2229,7 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* s,UINT interval,UINT flags) {
     auto* renderer=RE::BSGraphics::Renderer::GetRendererData();
     if(!renderer||!IsGamePresentation(s,reinterpret_cast<IDXGISwapChain*>(renderer->renderWindows[0].swapChain),flags,hookedSwapChain))
         return oldPresent(s,interval,flags);
+    renderThreadId.store(::GetCurrentThreadId(),std::memory_order_relaxed);
     DrainSceneReset();
     ClearAllPassTags();
     if(frame==1)SKSE::log::info("Present hook active");
@@ -2219,14 +2253,19 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* s,UINT interval,UINT flags) {
     DrainVisualUpdates(bottleProjection.ShadowCount(frame),native.confirmed,bottleProjection.CausticCount(frame));
     try{dblui::Present(unsigned(instances.size()));}catch(const std::exception& e){SKSE::log::error("Performance UI skipped: {}",e.what());}
     static std::string_view lastStatus;
+    static bool lastHasMask=false;
+    const auto maskDraws=bottleProjection.ShadowCount(frame);
+    const auto causticDraws=bottleProjection.CausticCount(frame);
     const auto status=native.confirmed?std::string_view("Native opaque shadow confirmed"):bottleProjection.Status(frame);
-    if(status!=lastStatus){
+    if(status!=lastStatus||(maskDraws>0)!=lastHasMask){
         lastStatus=status;
+        lastHasMask=maskDraws>0;
         SKSE::log::info("[DBL-bottle-projection] mode=automatic native_confirmed={} mask_draws={} caustic_draws={} status='{}'",
-                        native.confirmed,bottleProjection.ShadowCount(frame),bottleProjection.CausticCount(frame),status);
+                        native.confirmed,maskDraws,causticDraws,status);
     }
     sceneSnapshot.depthLoaned=nativeGlassSnapshot.depthLoaned=false;
     targetCheckCache={};
+    activeBottleBudget.CommitFrame(dblui::MaxActiveBottles());
     SelectNearbyProjections();
     tmdReflections.Reset();
     RefreshIndexedDraw(reinterpret_cast<ID3D11DeviceContext*>(renderer->context));
@@ -2234,6 +2273,7 @@ HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* s,UINT interval,UINT flags) {
     return oldPresent(s,interval,flags);
 }
 void setup(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags) {
+    if(!IsRenderThread()){oldSetup(shader,pass,flags);return;}
     DrainSceneReset();
     if(!postProcessingRechecked)recheckWorldPostProcessingHook();
     static const RE::BSFixedString kBottle("Bottle");
@@ -2286,10 +2326,22 @@ void setup(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags) {
     dblui::CPUCost hooks(dblui::CPUStage::Hooks);
     if(!validGeometry)return;
     setupGeometry=pass->geometry;
-    if(!bottleProjection.Casters(frame).empty()&&((pass->numLights&&pass->sceneLights)||openReceiverAtlasSlot)&&
+    if(runtimeCompat.AllowForeignPassProjection()&&!bottleProjection.Casters(frame).empty()&&
+       ((pass->numLights&&pass->sceneLights)||openReceiverAtlasSlot)&&
        !SkipProjectionForNoShadow(*pass,WorldProjectionLights())){
-        projectionReceiverBuffers=CaptureExpectedBuffers(pass->geometry,false);
-        if(projectionReceiverBuffers.valid)projectionReceiverPass=pass;
+        bool lightMatches=openReceiverAtlasSlot.has_value();
+        if(!lightMatches&&pass->numLights&&pass->sceneLights){
+            const auto lightCount=std::min<std::size_t>(pass->numLights,kMaxProjectionPassLights);
+            if(const auto* activeLight=bottleProjection.ReceiverLight(frame)){
+                lightMatches=std::find(pass->sceneLights,pass->sceneLights+lightCount,activeLight)!=pass->sceneLights+lightCount;
+            }else if(const auto* candidateLight=ProjectionReceiverLight(*pass)){
+                lightMatches=FindProjectionReceiverCandidates(*candidateLight).count>0;
+            }
+        }
+        if(lightMatches){
+            projectionReceiverBuffers=CaptureExpectedBuffers(pass->geometry,false);
+            if(projectionReceiverBuffers.valid)projectionReceiverPass=pass;
+        }
     }
     if(pass->geometry->name==kReflection&&pass->geometry->parent){
         const auto reflectionBuffers=CaptureExpectedBuffers(pass->geometry,true);
@@ -2317,21 +2369,32 @@ void setup(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags) {
     else ObserveBottleFitting(pass);
 }
 void restore(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags) {
-    ClearLightingPassTags();
+    if(IsRenderThread())ClearLightingPassTags();
     oldRestore(shader,pass,flags);
 }
 void setupUtility(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags){
+    if(!IsRenderThread()){oldUtilitySetup(shader,pass,flags);return;}
     utilityPass=nullptr;
     utilityBuffers={};
     oldUtilitySetup(shader,pass,flags);
-    if(pass&&pass->geometry&&pass->geometry->AsGeometry()){
+    if(!runtimeCompat.AllowForeignPassProjection()||!nearbyProjections.front().body||
+       !pass||!pass->geometry||!pass->geometry->parent)return;
+    std::array<const void*,std::tuple_size_v<decltype(nearbyProjections)>> parents{};
+    size_t parentCount=0;
+    for(const auto& candidate:nearbyProjections){
+        if(candidate.body&&candidate.body->parent)parents[parentCount++]=candidate.body->parent;
+    }
+    if(!dbl::MatchesNearbyBottleParent(pass->geometry->parent,{parents.data(),parentCount}))return;
+    if(pass->geometry->AsGeometry()){
         utilityBuffers=CaptureExpectedBuffers(pass->geometry,true);
         if(utilityBuffers.valid)utilityPass=pass;
     }
 }
 void restoreUtility(RE::BSShader* shader,RE::BSRenderPass* pass,uint32_t flags){
-    utilityPass=nullptr;
-    utilityBuffers={};
+    if(IsRenderThread()){
+        utilityPass=nullptr;
+        utilityBuffers={};
+    }
     oldUtilityRestore(shader,pass,flags);
 }
 void (*previousShadowMaps)(){};
@@ -2368,8 +2431,29 @@ void InstallEngineShadowCapture(){
 }
 
 void install() {
+    dblui::LoadUserSettings();
+    const bool legacyDllLoaded=::GetModuleHandleW(L"SkyrimBottlePrototype.dll")!=nullptr;
+    std::error_code legacyFsEc;
+    const bool legacyFolderExists=std::filesystem::exists(L"Data/SKSE/Plugins/SkyrimBottlePrototype",legacyFsEc);
+    if(legacyFolderExists&&!legacyDllLoaded){
+        SKSE::log::warn("[DBL-conflict] Leftover Data/SKSE/Plugins/SkyrimBottlePrototype folder detected. Remove it if you are no longer using the legacy prototype.");
+    }
+    if(legacyDllLoaded){
+        legacyConflictDetected=true;
+        SKSE::log::error("[DBL-conflict] Legacy SkyrimBottlePrototype.dll is loaded alongside DynamicBottleLiquidsSE.dll. Remove SkyrimBottlePrototype.dll (and any Data/SKSE/Plugins/SkyrimBottlePrototype folder) to prevent crashes and doubled bottle rendering. Skipping DynamicBottleLiquidsSE hook installation.");
+        if(auto logger=spdlog::default_logger())logger->flush();
+        return;
+    }
     auto* data=RE::BSGraphics::Renderer::GetRendererData();
     if(!data||!data->context||!data->forwarder)throw std::runtime_error("Renderer unavailable");
+    auto* immediateCtx=reinterpret_cast<ID3D11DeviceContext*>(data->context);
+    const bool wrappedContext=dbl::native_d3d11::IsWrappedImmediateContext(immediateCtx);
+    const auto requestedMode=dbl::ParseCompatibilityMode(dblui::RequestedCompatibilityMode());
+    runtimeCompat.Resolve(requestedMode,wrappedContext);
+    ComPtr<ID3D11DeviceContext1> rawCtx1;
+    immediateCtx->QueryInterface(IID_PPV_ARGS(&rawCtx1));
+    const std::string rawCtx1Owner=rawCtx1?dbl::native_d3d11::DescribeContextOwner(rawCtx1.Get()):std::string("none");
+    const bool hasContext1=ExtendedContext(immediateCtx)!=nullptr;
     const auto frameworks=LoadedShaderFrameworks();
     if(std::any_of(frameworks.begin(),frameworks.end(),[](HMODULE module){return module!=nullptr;})){
         const std::filesystem::path shaders=L"Data/Shaders";
@@ -2432,6 +2516,19 @@ void install() {
     oldUtilityRestore=reinterpret_cast<GeometryFn>(utilityVtbl[7]);
     utility.write_vfunc(6,&setupUtility);utility.write_vfunc(7,&restoreUtility);
     installHDRProbe();
+    SKSE::log::info("[DBL-env] d3d11={} wrapped={} context1={} raw_ctx1={} compat_requested={} compat_effective={} projection={} arena={} om_uav_guard={} cull={} max_active_bottles={} legacy_conflict={}",
+        dbl::native_d3d11::DescribeContextOwner(immediateCtx),
+        wrappedContext,
+        hasContext1,
+        rawCtx1Owner,
+        dbl::CompatibilityModeName(runtimeCompat.requested),
+        runtimeCompat.safeMode?"safe":"full",
+        runtimeCompat.AllowForeignPassProjection(),
+        runtimeCompat.AllowConstantArena()&&bottleArena.supported,
+        runtimeCompat.AllowOmUavQuery(),
+        runtimeCompat.AllowFrontFaceCulling(),
+        dblui::MaxActiveBottles(),
+        legacyConflictDetected);
     SKSE::log::info("Bottle hooks ready. {} loaded shape/appearance profiles.",profiles.size());
     if(auto logger=spdlog::default_logger())logger->flush();
 }
@@ -2564,6 +2661,11 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
             }
             if(m->type==SKSE::MessagingInterface::kPreLoadGame||m->type==SKSE::MessagingInterface::kNewGame){
                 requestedSceneResetEpoch.fetch_add(1,std::memory_order_acq_rel);
+            }
+            if((m->type==SKSE::MessagingInterface::kPostLoadGame||m->type==SKSE::MessagingInterface::kNewGame)&&
+               legacyConflictDetected&&!legacyConflictNotified){
+                legacyConflictNotified=true;
+                RE::DebugMessageBox("Dynamic Bottle Liquids SE detected legacy SkyrimBottlePrototype.dll loaded at the same time. Remove SkyrimBottlePrototype.dll (and any Data/SKSE/Plugins/SkyrimBottlePrototype folder) and restart Skyrim.");
             }
         })){
             SKSE::log::error("Could not register the SKSE message listener");

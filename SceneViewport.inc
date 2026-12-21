@@ -36,25 +36,25 @@ struct SceneViewportBuffer {
 struct SceneViewportBinding {
     static constexpr UINT slot=13;
     ID3D11DeviceContext* context;
-    ComPtr<ID3D11DeviceContext1> extended;
+    ID3D11DeviceContext1* extended=nullptr;
     NativeConstantSlice previous;
     bool compute;
 
     SceneViewportBinding(ID3D11DeviceContext* context,ID3D11Buffer* buffer,bool compute)
         :context(context),compute(compute){
-        context->QueryInterface(IID_PPV_ARGS(&extended));
+        extended=ExtendedContext(context);
         if(compute){
             if(extended)extended->CSGetConstantBuffers1(slot,1,&previous.buffer,&previous.first,&previous.count);
             else context->CSGetConstantBuffers(slot,1,&previous.buffer);
             context->CSSetConstantBuffers(slot,1,&buffer);
         }else{
-            previous.Read(context,extended.Get(),false,slot);
+            previous.Read(context,extended,false,slot);
             context->PSSetConstantBuffers(slot,1,&buffer);
         }
     }
     ~SceneViewportBinding(){
         if(!compute){
-            previous.Bind(context,extended.Get(),false,slot);
+            previous.Bind(context,extended,false,slot);
             return;
         }
         auto* buffer=previous.buffer.Get();

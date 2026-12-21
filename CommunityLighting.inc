@@ -50,7 +50,7 @@ struct CSFrameLighting {
         liveAtlasCache.Reset();liveAtlasOk=false;
     }
     void readStrict(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,NativeConstantSlice& result)const{
-        if(!layout)return;
+        if(!layout||!ranged)return;
         result.Read(c,ranged,false,layout->strictSlot);
         if(!result.Contains(layout->strictRegisters))result={};
     }
@@ -128,6 +128,7 @@ struct CSFrameLighting {
         return ok;
     }
     bool live(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,Bindings& result)const{
+        if(!layout||!ranged)return false;
         readStrict(c,ranged,result.strict);
         if(!result.strict.buffer)return false;
         result.constants[0].Read(c,ranged,false,layout->sharedSlot);
@@ -204,7 +205,7 @@ struct CSFrameLighting {
     bool capture(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,const NativeConstantSlice* glassSource,
                  NativeConstantSlice& glassReplay){
         if(ready)return true;
-        if(!layout)return false;
+        if(!layout||!ranged)return false;
         const bool guarded=reuseOnUpscaling&&watch.Install(c,ranged);
         if(reuseOnUpscaling){
             static bool reported[2]{};
@@ -294,23 +295,23 @@ struct CSFrameLighting {
 
 struct CSLightingRestore {
     ID3D11DeviceContext* c;
-    ComPtr<ID3D11DeviceContext1> extended;
+    ID3D11DeviceContext1* extended=nullptr;
     NativeConstantSlice buffers[std::size(CSFrameLighting::constantSlots)];
     ID3D11ShaderResourceView* low[3]{};
     ID3D11ShaderResourceView* high[7]{};
     bool active;
 
-    CSLightingRestore(ID3D11DeviceContext* context,bool enabled,ID3D11DeviceContext1* known=nullptr)
-        :c(context),extended(known),active(enabled){
+    CSLightingRestore(ID3D11DeviceContext* context,bool enabled)
+        :c(context),active(enabled){
         if(!active)return;
-        if(!extended)c->QueryInterface(IID_PPV_ARGS(&extended));
-        for(UINT i=0;i<std::size(buffers);++i)buffers[i].Read(c,extended.Get(),false,CSFrameLighting::constantSlots[i]);
+        extended=ExtendedContext(c);
+        for(UINT i=0;i<std::size(buffers);++i)buffers[i].Read(c,extended,false,CSFrameLighting::constantSlots[i]);
         c->PSGetShaderResources(35,3,low);
         c->PSGetShaderResources(39,7,high);
     }
     ~CSLightingRestore(){
         if(!active)return;
-        for(UINT i=0;i<std::size(buffers);++i)buffers[i].Bind(c,extended.Get(),false,CSFrameLighting::constantSlots[i]);
+        for(UINT i=0;i<std::size(buffers);++i)buffers[i].Bind(c,extended,false,CSFrameLighting::constantSlots[i]);
         c->PSSetShaderResources(35,3,low);
         c->PSSetShaderResources(39,7,high);
         for(auto* view:low)if(view)view->Release();

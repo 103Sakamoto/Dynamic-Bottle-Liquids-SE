@@ -50,9 +50,9 @@ struct ForwardCapture {
             chunk.strictConstants=std::move(pending.strictConstants);
         }
         // The engine may use compute between bottle draws. Restore every touched
-        // binding, including ranges, UAV counters and shader class instances.
-        ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* instances[256]{};UINT instanceCount=256;
-        c->CSGetShader(&previousShader,instances,&instanceCount);
+        // binding, including ranges and UAV counters.
+        ComPtr<ID3D11ComputeShader> previousShader;
+        c->CSGetShader(&previousShader,nullptr,nullptr);
         ID3D11Buffer* previousCB[7]{};UINT first[7]{},count[7]{};UINT cbCount=7;
         extended->CSGetConstantBuffers1(0,cbCount,previousCB,first,count);
         ComPtr<ID3D11UnorderedAccessView> previousStrictUAV;if(csActive)c->CSGetUnorderedAccessViews(1,1,&previousStrictUAV);
@@ -66,8 +66,8 @@ struct ForwardCapture {
         UINT keep=~0u;
         view=previousUAV.Get();c->CSSetUnorderedAccessViews(0,1,&view,&keep);
         if(csActive){auto* v=previousStrictUAV.Get();c->CSSetUnorderedAccessViews(1,1,&v,&keep);}
-        extended->CSSetConstantBuffers1(0,cbCount,previousCB,first,count);c->CSSetShader(previousShader.Get(),instances,instanceCount);
-        for(auto* b:previousCB)if(b)b->Release();for(UINT i=0;i<instanceCount;++i)instances[i]->Release();
+        extended->CSSetConstantBuffers1(0,cbCount,previousCB,first,count);c->CSSetShader(previousShader.Get(),nullptr,0);
+        for(auto* b:previousCB)if(b)b->Release();
         UINT base=UINT(slot)*stride/16;
         for(int i=0;i<3;++i){bindings.vsCB[i]=chunk.constants;bindings.vsFirst[i]=base+16*i;bindings.vsCount[i]=16;}
         for(int i=0;i<2;++i){bindings.psCB[i]=chunk.constants;bindings.psFirst[i]=base+48+16*i;bindings.psCount[i]=i==0?16:32;}

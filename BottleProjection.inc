@@ -26,12 +26,11 @@ struct BottleProjection {
                               RE::NiPoint3 origin,float radiusSquared,RE::NiPoint3 anchor){
         if(HasReceiverLight(frame))return;
         ComPtr<ID3D11Device> device;
-        ComPtr<ID3D11DeviceContext1> ranged;
         ctx->GetDevice(&device);
-        ctx->QueryInterface(IID_PPV_ARGS(&ranged));
+        auto* ranged=ExtendedContext(ctx);
         NativeConstantSlice geometry,lighting;
-        geometry.Read(ctx,ranged.Get(),true,2);
-        lighting.Read(ctx,ranged.Get(),false,2);
+        geometry.Read(ctx,ranged,true,2);
+        lighting.Read(ctx,ranged,false,2);
         if(geometry.Contains(3)&&lighting.Contains(30)&&
            receiverWorld.Copy(ctx,device.Get(),geometry)&&receiverLights.Copy(ctx,device.Get(),lighting)){
             receiverFrame=frame;
@@ -108,6 +107,10 @@ struct BottleProjection {
         rasterDesc.CullMode=D3D11_CULL_NONE;
         rasterDesc.DepthClipEnable=TRUE;
         check(device->CreateRasterizerState(&rasterDesc,&raster));
+        D3D11_DEPTH_STENCIL_DESC depthDesc{};
+        depthDesc.DepthEnable=FALSE;
+        depthDesc.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;
+        check(device->CreateDepthStencilState(&depthDesc,&noDepth));
     }
 
     struct Caster {
@@ -181,11 +184,10 @@ struct BottleProjection {
         const auto viewport=WorldViewport(ctx,depthDesc);
         if(!viewport)return;
         ComPtr<ID3D11Device> device;
-        ComPtr<ID3D11DeviceContext1> ranged;
         ctx->GetDevice(&device);
-        ctx->QueryInterface(IID_PPV_ARGS(&ranged));
+        auto* ranged=ExtendedContext(ctx);
         NativeConstantSlice frameConstants;
-        frameConstants.Read(ctx,ranged.Get(),true,12);
+        frameConstants.Read(ctx,ranged,true,12);
         if(!frameConstants.Contains(12)||!SelectDepthView(device.Get(),depth.Get(),depthDesc))return;
         if(maskSource!=source){
             maskDesc.Format=maskView.Format;
@@ -308,12 +310,11 @@ struct BottleProjection {
 
         ComPtr<ID3D11Device> device;
         ctx->GetDevice(&device);
-        ComPtr<ID3D11DeviceContext1> ranged;
-        ctx->QueryInterface(IID_PPV_ARGS(&ranged));
+        auto* ranged=ExtendedContext(ctx);
         NativeConstantSlice nativeWorld,nativeFrame,nativeLights;
-        nativeWorld.Read(ctx,ranged.Get(),true,2);
-        nativeFrame.Read(ctx,ranged.Get(),true,12);
-        nativeLights.Read(ctx,ranged.Get(),false,2);
+        nativeWorld.Read(ctx,ranged,true,2);
+        nativeFrame.Read(ctx,ranged,true,12);
+        nativeLights.Read(ctx,ranged,false,2);
         waiting="Waiting for native camera and light constants";
         if(!nativeWorld.Contains(3)||!nativeFrame.Contains(12)||
            (!nativeLights.Contains(30)&&!reflection&&!useReceiver))return;
@@ -417,8 +418,7 @@ private:
     // the projection in their original order even with a different HDR path.
     void Submit(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,bool writingMask,const RE::BSGeometry* owner,uint64_t frame){
         OpticalState saved(ctx);
-        ComPtr<ID3D11DeviceContext1> ranged;
-        ctx->QueryInterface(IID_PPV_ARGS(&ranged));
+        auto* ranged=ExtendedContext(ctx);
         const UINT vertexSlots[]={0,2,7,8,9,10,12}, pixelSlots[]={2,9,10,11};
         struct ProjectionBindingsGuard {
             ID3D11DeviceContext* ctx;
@@ -442,7 +442,7 @@ private:
                 for(size_t i=0;i<vCount;++i)oldVS[i].Bind(ctx,ranged,true,vSlots[i]);
                 for(size_t i=0;i<pCount;++i)oldPS[i].Bind(ctx,ranged,false,pSlots[i]);
             }
-        } bindingsGuard(ctx,ranged.Get(),vertexSlots,std::size(vertexSlots),pixelSlots,std::size(pixelSlots));
+        } bindingsGuard(ctx,ranged,vertexSlots,std::size(vertexSlots),pixelSlots,std::size(pixelSlots));
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ctx->GSSetShader(nullptr,nullptr,0);
@@ -461,6 +461,7 @@ private:
         ctx->PSSetShaderResources(4,1,&focusInput);
         if(tile){auto* filter=tileSampler.Get();ctx->PSSetSamplers(0,1,&filter);}
         ctx->OMSetRenderTargets(1,&target,nullptr);
+        if(noDepth)ctx->OMSetDepthStencilState(noDepth.Get(),0);
         ctx->OMSetBlendState(writingMask?maskMultiply.Get():modulate.Get(),nullptr,~0u);
         const D3D11_VIEWPORT viewport{0,0,values.screen.x,values.screen.y,values.screen.z,values.screen.w};
         ctx->RSSetViewports(1,&viewport);
@@ -470,22 +471,22 @@ private:
         ctx->UpdateSubresource(block,0,nullptr,&values,0,0);
         ctx->VSSetConstantBuffers(10,1,&block);
         ctx->PSSetConstantBuffers(10,1,&block);
-        lights.Bind(ctx,ranged.Get(),true,0);
-        world.Bind(ctx,ranged.Get(),true,2);
-        world.Bind(ctx,ranged.Get(),false,2);
-        donorLights.Bind(ctx,ranged.Get(),true,7);
-        localDonor.Bind(ctx,ranged.Get(),true,8);
-        camera.Bind(ctx,ranged.Get(),true,12);
+        lights.Bind(ctx,ranged,true,0);
+        world.Bind(ctx,ranged,true,2);
+        world.Bind(ctx,ranged,false,2);
+        donorLights.Bind(ctx,ranged,true,7);
+        localDonor.Bind(ctx,ranged,true,8);
+        camera.Bind(ctx,ranged,true,12);
 
         if(writingMask){
             ComPtr<ID3D11ShaderResourceView> cluster;
             ctx->PSGetShaderResources(35,1,&cluster);
             ctx->VSGetShaderResources(35,1,&bindingsGuard.previousCluster);
             auto* clusterView=cluster.Get();ctx->VSSetShaderResources(35,1,&clusterView);
-            bindingsGuard.previousStrict.Read(ctx,ranged.Get(),true,3);
+            bindingsGuard.previousStrict.Read(ctx,ranged,true,3);
             bindingsGuard.maskBound=true;
-            NativeConstantSlice strict;strict.Read(ctx,ranged.Get(),false,3);
-            strict.Bind(ctx,ranged.Get(),true,3);
+            NativeConstantSlice strict;strict.Read(ctx,ranged,false,3);
+            strict.Bind(ctx,ranged,true,3);
             auto* relative=relativeCaster.Get();
             ctx->VSSetConstantBuffers(9,1,&relative);
             ctx->PSSetConstantBuffers(9,1,&relative);
@@ -506,6 +507,7 @@ private:
     ComPtr<ID3D11VertexShader> vertex,maskVertex;
     ComPtr<ID3D11PixelShader> pixel,maskPixel;
     ComPtr<ID3D11BlendState> modulate,maskMultiply;
+    ComPtr<ID3D11DepthStencilState> noDepth;
     ComPtr<ID3D11RasterizerState> raster;
     ComPtr<ID3D11Texture2D> snapshot,currentDepthTexture,maskSource;
     ComPtr<ID3D11ShaderResourceView> snapshotView,currentDepth,shadow,receiverDepth;

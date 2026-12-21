@@ -6,7 +6,7 @@ Dynamic Bottle Liquids SE animates liquid in supported Skyrim Special Edition bo
 
 ## Installation
 
-Version **1.3.0** uses one DLL across Steam and GOG with the matching SKSE and Address Library for your game version.
+Version **1.3.1** uses one DLL across Steam and GOG with the matching SKSE and Address Library for your game version.
 
 | Skyrim SE / AE | Store | SKSE |
 | --- | --- | --- |
@@ -19,11 +19,19 @@ Version **1.3.0** uses one DLL across Steam and GOG with the matching SKSE and A
 
 Install the core and replace older DBL cores and shader overrides in your mod manager. The plugin is `SKSE/Plugins/DynamicBottleLiquidsSE.dll`. Move custom JSON layers from the old core’s `profiles.d` folder to `SKSE/Plugins/DynamicBottleLiquidsSE/profiles.d/`.
 
-Install the compatibility patches after the core and the bottle replacers they target. The 1.2 compatibility installer works with 1.3.0. The core contains Assorted Mesh Fixes-based vanilla bottles. Leave **General Potion Replacers** on **Skip** for vanilla, or select **RUSTIC ANIMATED POTIONS and POISONS** when using that replacer.
+Install the compatibility patches after the core and the bottle replacers they target. The 1.3.0 (and 1.2) compatibility installer works with 1.3.1. The core contains Assorted Mesh Fixes-based vanilla bottles. Leave **General Potion Replacers** on **Skip** for vanilla, or select **RUSTIC ANIMATED POTIONS and POISONS** when using that replacer.
 
 For Unified Potions PBR, XMead PBR Clear, or Destrier Wine PBR, rerun PG Patcher after installing the DBL patch. Give the DBL meshes priority among PG Patcher’s inputs, then let the generated output overwrite the DBL patch.
 
 With Light Placer and a matching rules pack, select **Emission** for ElSopa or Medieval Potions and **Original glow only** for Skyking. RUSTIC and ElSopa Animated retain their original animated glow. Light placement follows the installed rules and winning models.
+
+## Changes in 1.3.1
+
+- Fixes a shadow-pass CTD in `d3d11.dll` during `BSUtilityShader` / directional shadow rendering by pre-filtering shadow and receiver passes on CPU before touching `ID3D11DeviceContext` and guarding draw hooks to the D3D11 render thread.
+- Detects leftover legacy `SkyrimBottlePrototype.dll` installations at `kDataLoaded`, skips conflicting hook installation, logs an explicit conflict error, and shows a one-time in-game warning.
+- Adds `CompatibilityMode = auto | safe | full` (in `Data/SKSE/Plugins/DBLPerformance.ini` under `[Compatibility]`) so wrapped D3D11 immediate contexts (such as ENB's `d3d11.dll`) stay strictly on D3D11.0 `ID3D11DeviceContext` via a single `QueryExtendedContext` / `ExtendedContext` path (preventing constant-buffer state-cache desync that caused missing liquid on nearby Skyking bottles, missing bottle shadows, and ENB lighting/overlay desyncs) and automatically disable wrapper-sensitive low-level paths (`MAP_WRITE_NO_OVERWRITE` constant-buffer arena, OM UAV queries, partial backbuffer copies, early soft-particle replay, front-face culling, and shader class-instance queries) while keeping bottle shadows and caustics enabled by default (`Mode = safe` also disables foreign-pass shadow/projection injection for preset troubleshooting).
+- Restores `BuildReceiverMask` shadow-receiver pre-filter eligibility for non-TMD bottles when point-light receiver candidates exist, isolates native-glass liquid tracking per pass domain (so auxiliary/reflection passes cannot suppress `kMAIN` world liquid draws on Skyking and other native-glass bottle patches), explicitly binds a depth-disabled state for bottle projection quads, removes unguarded compute-shader class-instance queries in `SharedBlur` and `ForwardCapture` (including a missing null check on release), gates live and replayed Community Shaders clustered lighting on a valid `ID3D11DeviceContext1`, and logs a single startup `[DBL-env]` diagnostic line.
+- Adds an optional active world-bottle cap (`[Performance] MaxActiveBottles`, default `0` = unlimited, configurable in INI or SKSE Menu Framework's Performance page) for dense multi-bottle scenes.
 
 ## Changes in 1.3.0
 

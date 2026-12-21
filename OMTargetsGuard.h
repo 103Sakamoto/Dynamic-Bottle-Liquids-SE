@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include "NativeD3D11.h"
 
 // Saves and restores OM render targets, depth-stencil view, and any bound OM
 // unordered access views on scope exit. Calling OMSetRenderTargets implicitly
@@ -30,13 +31,26 @@ struct OMTargetsGuard {
 
     OMTargetsGuard() = default;
     explicit OMTargetsGuard(ID3D11DeviceContext* ctx) { Capture(ctx); }
+    OMTargetsGuard(ID3D11DeviceContext* ctx, bool queryUavs) { Capture(ctx, queryUavs); }
     OMTargetsGuard(const OMTargetsGuard&) = delete;
     OMTargetsGuard& operator=(const OMTargetsGuard&) = delete;
 
     void Capture(ID3D11DeviceContext* ctx) {
+        Capture(ctx, !dbl::native_d3d11::IsWrappedImmediateContext(ctx));
+    }
+
+    void Capture(ID3D11DeviceContext* ctx, bool queryUavs) {
         ReleaseSaved();
         context = ctx;
         if (!context) return;
+        if (!queryUavs) {
+            context->OMGetRenderTargets(
+                D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, &depth);
+            uavSlotCount = 0;
+            hasUavs = false;
+            active = true;
+            return;
+        }
         uavSlotCount = UavSlotLimit(context);
         context->OMGetRenderTargetsAndUnorderedAccessViews(
             D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, &depth,

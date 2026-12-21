@@ -41,7 +41,7 @@ void resolveBottleScene(ID3D11Resource* mainScene,BottleSceneBoundary boundary){
                     opticalBuffers.particleRequestedDepthBatches);
             }
         }
-        if(!opticalBuffers.compose(frame,mainScene,beforeUpscaling))return;
+        if(!opticalBuffers.compose(frame,mainScene,beforeUpscaling,runtimeCompat.AllowPartialColorCopy()))return;
 
         const auto& viewport=opticalBuffers.producerViewport;
         static float previousWidth=0,previousHeight=0;

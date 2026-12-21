@@ -873,6 +873,68 @@ int main() try
                 }
             }
         }
+
+        // BottleDirectLiquidOnlyVanilla (Skyking/direct-liquid path on Vanilla & ENB) vs BottleImmediate parity:
+        {
+            const auto dirVanillaBlob = load(L"BottleDirectLiquidOnlyVanilla.cso");
+            const auto immBlob = load(L"BottleImmediate.cso");
+            ComPtr<ID3D11PixelShader> dirVanillaPs, immPs;
+            check(device->CreatePixelShader(dirVanillaBlob->GetBufferPointer(), dirVanillaBlob->GetBufferSize(), nullptr, &dirVanillaPs));
+            check(device->CreatePixelShader(immBlob->GetBufferPointer(), immBlob->GetBufferSize(), nullptr, &immPs));
+
+            auto skykingBottle = makeBaseBottle(false);
+            skykingBottle.Eye = {0.f, 0.f, 0.f, float(1u | 2u | 8u)}; // vanilla/ENB flags (no CS bit 4, no pre-exposed bit 128)
+            skykingBottle.Appearance = {0.28f, 1.f, 1.f, 0.f}; // Skyking: glassOpacity=0.28, liquid_only=1, liquid_opacity=1
+            skykingBottle.LiquidMaterial = {0.f, 1.f, 13.57f, 16.f}; // textured bulk slosh
+            skykingBottle.LiquidEffects = {3.0f, 0.f, 0.f, 0.f}; // Skyking liquid_emission=3.0
+            skykingBottle.EmissionColor = {0.61f, 0.f, 0.58f, 1.f};
+            skykingBottle.GlassColor = {0.8f, 0.85f, 0.9f, 1.f};
+
+            auto runPs = [&](ID3D11PixelShader* ps) {
+                const auto cb10 = makeConstBuf(&skykingBottle, sizeof(skykingBottle));
+                const V4 ray{0.f, -2.9f, 8.f, 0.f};
+                const auto cbRay0 = makeConstBuf(&ray, sizeof(ray));
+                const float clear[4]{0.f, 0.f, 0.f, 0.f};
+                context->ClearRenderTargetView(brtv.Get(), clear);
+                const D3D11_VIEWPORT bvp{0, 0, float(bw), float(bh), 0, 1};
+                context->RSSetViewports(1, &bvp);
+                context->RSSetState(raster.Get());
+                context->OMSetBlendState(nullptr, nullptr, ~0u);
+                context->OMSetDepthStencilState(nullptr, 0);
+                context->VSSetShader(bottleVs.Get(), nullptr, 0);
+                context->VSSetConstantBuffers(0, 1, cbRay0.GetAddressOf());
+                context->PSSetShader(ps, nullptr, 0);
+                ID3D11Buffer* cbs[11]{
+                    cbZero.Get(), cbZero.Get(), cbZero.Get(), cbZero.Get(),
+                    cbZero.Get(), cbZero.Get(), cbZero.Get(), cbZero.Get(),
+                    cbZero.Get(), nullptr, cb10.Get()
+                };
+                context->PSSetConstantBuffers(0, 11, cbs);
+                ID3D11ShaderResourceView* srvs[14]{};
+                srvs[0] = dummy2dSrv.Get(); srvs[1] = dummy2dSrv.Get(); srvs[13] = dummy2dSrv.Get();
+                context->PSSetShaderResources(0, 14, srvs);
+                ID3D11SamplerState* samps[14]{};
+                for (auto& s : samps) s = linear.Get();
+                context->PSSetSamplers(0, 14, samps);
+                context->OMSetRenderTargets(1, brtv.GetAddressOf(), nullptr);
+                context->Draw(3, 0);
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                context->CopyResource(bstage.Get(), brt.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                check(context->Map(bstage.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+                std::array<Color, bw> row{};
+                std::memcpy(row.data(), mapped.pData, sizeof(row));
+                context->Unmap(bstage.Get(), 0);
+                return row[8];
+            };
+
+            const Color vanOut = runPs(dirVanillaPs.Get());
+            const Color immOut = runPs(immPs.Get());
+            if (!(vanOut[3] > 0.70f && vanOut[0] > 0.5f)) {
+                throw std::runtime_error("BottleDirectLiquidOnlyVanilla produced transparent or dark Skyking liquid");
+            }
+            expect(vanOut, immOut, "BottleDirectLiquidOnlyVanilla diverged from BottleImmediate for Skyking");
+        }
     }
     return 0;
 }

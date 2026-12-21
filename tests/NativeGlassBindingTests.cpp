@@ -11,7 +11,8 @@ using Microsoft::WRL::ComPtr;
 #include "NativeD3D11.h"
 
 struct FakeWrappedContext {
-    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) { return E_NOINTERFACE; }
+    int qiCalls = 0;
+    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) { ++qiCalls; return E_NOINTERFACE; }
     virtual ULONG STDMETHODCALLTYPE AddRef() { return 1; }
     virtual ULONG STDMETHODCALLTYPE Release() { return 1; }
 };
@@ -239,6 +240,15 @@ int main(){try{
     ComPtr<ID3D11ShaderResourceView> afterDualSrv;
     c->PSGetShaderResources(15,1,&afterDualSrv);
     demand(afterDualSrv.Get()==dualSrv.Get(),"SRV at slot 15 was hazard-stripped during RTV/SRV restore");
+
+    FakeWrappedContext fakeWrapped{};
+    demand(dbl::native_d3d11::AllowExtendedContext(c.Get()),"Native immediate context should allow ID3D11DeviceContext1");
+    demand(!dbl::native_d3d11::AllowExtendedContext(&fakeWrapped),"Wrapped immediate context must stay on D3D11.0 ID3D11DeviceContext");
+    ComPtr<ID3D11DeviceContext1> queriedNative,queriedWrapped;
+    dbl::native_d3d11::QueryExtendedContext(c.Get(),queriedNative.ReleaseAndGetAddressOf());
+    dbl::native_d3d11::QueryExtendedContext(&fakeWrapped,queriedWrapped.ReleaseAndGetAddressOf());
+    demand(queriedNative!=nullptr,"QueryExtendedContext should return ID3D11DeviceContext1 for native context");
+    demand(queriedWrapped==nullptr&&fakeWrapped.qiCalls==0,"QueryExtendedContext must skip QueryInterface on wrapped context");
 
     std::cout<<"PASS: opaque pass preserved; four-target transparent liquid draw; auxiliary buffers/depth untouched; original targets, glass texture, depth state, OM UAVs, live IA tags, wrapped context guard, scissors, CS UAV counter, and SRV/RTV order verified\n";
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d11_1.h>
 #include <wrl/client.h>
+#include "NativeD3D11.h"
 
 inline bool IsGamePresentation(IDXGISwapChain* submitted, IDXGISwapChain* primary, UINT flags,
                                IDXGISwapChain* hooked = nullptr)
@@ -26,9 +27,12 @@ class BottleConstantBinding {
 public:
     BottleConstantBinding(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* known, ID3D11Buffer* bottle,
                           UINT sliceFirst = 0, UINT sliceCount = 0)
-        : context(ctx), ranged(known)
+        : context(ctx)
     {
-        if (!ranged) context->QueryInterface(IID_PPV_ARGS(&ranged));
+        if (dbl::native_d3d11::AllowExtendedContext(ctx)) {
+            ranged = known;
+            if (!ranged) dbl::native_d3d11::QueryExtendedContext(ctx, ranged.ReleaseAndGetAddressOf());
+        }
         if (ranged) ranged->PSGetConstantBuffers1(10, 1, &previous, &first, &count);
         else context->PSGetConstantBuffers(10, 1, &previous);
         if (ranged && sliceCount > 0) ranged->PSSetConstantBuffers1(10, 1, &bottle, &sliceFirst, &sliceCount);

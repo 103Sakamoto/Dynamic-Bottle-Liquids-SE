@@ -95,13 +95,12 @@ struct SharedBlur {
   struct SharedBlurStateGuard {
    ID3D11DeviceContext* c;
    ComPtr<ID3D11ComputeShader> shader;
-   ID3D11ClassInstance* classes[256]{};UINT count=256;
    ID3D11ShaderResourceView* oldSRV[2]{};
    ComPtr<ID3D11UnorderedAccessView> oldUAV;
    OMTargetsGuard om;
    ComPtr<ID3D11ShaderResourceView> oldBlur;
    explicit SharedBlurStateGuard(ID3D11DeviceContext* ctx):c(ctx),om(ctx){
-    c->CSGetShader(&shader,classes,&count);
+    c->CSGetShader(&shader,nullptr,nullptr);
     c->CSGetShaderResources(0,2,oldSRV);c->CSGetUnorderedAccessViews(0,1,&oldUAV);
     c->OMSetRenderTargets(0,nullptr,nullptr);
     // A previous PS read must not overlap the output being regenerated.
@@ -113,9 +112,8 @@ struct SharedBlur {
     om.Restore();
     auto* previous=oldBlur.Get();c->PSSetShaderResources(12,1,&previous);
     auto* u=oldUAV.Get();UINT keep=~0u;c->CSSetUnorderedAccessViews(0,1,&u,&keep);
-    c->CSSetShaderResources(0,2,oldSRV);c->CSSetShader(shader.Get(),classes,count);
+    c->CSSetShaderResources(0,2,oldSRV);c->CSSetShader(shader.Get(),nullptr,0);
     for(auto* p:oldSRV)if(p)p->Release();
-    for(UINT i=0;i<count;i++)if(classes[i])classes[i]->Release();
    }
   } stateGuard(c);
   RefractionCameraBinding cameraBinding(c,camera,true);

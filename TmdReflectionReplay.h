@@ -98,7 +98,7 @@ class TmdReflectionReplay {
         vertexCheck={};pixelCheck={};liveVertex={};livePixel={};deferredTried=false;
         context=immediate;
         immediate->GetDevice(device.ReleaseAndGetAddressOf());
-        context.As(&immediate1);
+        dbl::native_d3d11::QueryExtendedContext(immediate, immediate1.ReleaseAndGetAddressOf());
         if(!device)return false;
         device.As(&deviceIdentity);
         Microsoft::WRL::ComPtr<ID3D11On12Device> on12;

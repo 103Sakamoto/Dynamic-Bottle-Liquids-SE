@@ -53,7 +53,10 @@ struct ReceiverTimer {
 };
 void RecordTile(bool caustic,TileEvent event);
 void RegisterFramework();
+void LoadUserSettings();
 void LabelDraw(int token,const char* name,uintptr_t instance);
 int TraceSampleCap();
+unsigned MaxActiveBottles();
+const char* RequestedCompatibilityMode();
 void Present(unsigned instances);
 }

@@ -131,6 +131,10 @@ std::string ShortcutLabel(){
     return std::format("Compact overlay shortcut: {}{}{}{}",shortcut.ctrl?"Ctrl+":"",
         shortcut.shift?"Shift+":"",shortcut.alt?"Alt+":"",*utf8?std::string(utf8):std::format("Key {}",shortcut.key));
 }
+bool SaveMaxActiveBottles(unsigned value){
+    const auto& path=SettingsPath();
+    return WritePrivateProfileStringW(L"Performance",L"MaxActiveBottles",std::to_wstring(value).c_str(),path.c_str())!=0;
+}
 void LoadShortcut(){
     const auto& path=SettingsPath();
     auto read=[&](const wchar_t* key,int fallback){
@@ -185,6 +189,25 @@ void RenderPage(){
     if(framework.button("Decrease samples by 12",{0,0}))traceSampleCap.store(std::max(12,currentCap-12),std::memory_order_relaxed);
     if(framework.button("Increase samples by 12",{0,0}))traceSampleCap.store(std::min(192,currentCap+12),std::memory_order_relaxed);
     if(framework.button("Restore 48 samples",{0,0}))traceSampleCap.store(48,std::memory_order_relaxed);
+    unsigned currentMaxBottles=maxActiveBottles.load(std::memory_order_relaxed);
+    auto bottleCapLabel=currentMaxBottles
+        ? std::format("Max dynamic world bottles (nearest): {}",currentMaxBottles)
+        : std::string("Max dynamic world bottles (nearest): Unlimited");
+    framework.text(bottleCapLabel.c_str(),nullptr);
+    if(framework.button("Decrease bottle cap by 4",{0,0})){
+        const unsigned next=currentMaxBottles<=4?0u:(currentMaxBottles-4u);
+        maxActiveBottles.store(next,std::memory_order_relaxed);
+        SaveMaxActiveBottles(next);
+    }
+    if(framework.button("Increase bottle cap by 4",{0,0})){
+        const unsigned next=currentMaxBottles==0?8u:std::min(256u,currentMaxBottles+4u);
+        maxActiveBottles.store(next,std::memory_order_relaxed);
+        SaveMaxActiveBottles(next);
+    }
+    if(framework.button("Unlimited bottles",{0,0})){
+        maxActiveBottles.store(0u,std::memory_order_relaxed);
+        SaveMaxActiveBottles(0u);
+    }
     bool compactFlag=compactRequested.load(std::memory_order_relaxed);
     if(framework.checkbox("Show compact overlay",&compactFlag))
         compactRequested.store(compactFlag,std::memory_order_relaxed);
@@ -307,6 +330,19 @@ template<class T> bool Bind(HMODULE module,T& target,const char* name){
 }
 
 
+void LoadUserSettings(){
+    const auto& path=SettingsPath();
+    const int cap=int(GetPrivateProfileIntW(L"Performance",L"MaxActiveBottles",0,path.c_str()));
+    maxActiveBottles.store(unsigned(std::clamp(cap,0,256)),std::memory_order_relaxed);
+    wchar_t wideMode[64]{};
+    GetPrivateProfileStringW(L"Compatibility",L"Mode",L"",wideMode,UINT(std::size(wideMode)),path.c_str());
+    if(!wideMode[0]){
+        GetPrivateProfileStringW(L"Compatibility",L"CompatibilityMode",L"auto",wideMode,UINT(std::size(wideMode)),path.c_str());
+    }
+    char utf8[64]{};
+    WideCharToMultiByte(CP_UTF8,0,wideMode,-1,utf8,int(sizeof(utf8)),nullptr,nullptr);
+    requestedCompatibilityMode=utf8[0]?std::string(utf8):std::string("auto");
+}
 void RegisterFramework(){
     if(registered.load(std::memory_order_acquire))return;
     auto module=GetModuleHandleW(L"SKSEMenuFramework.dll");

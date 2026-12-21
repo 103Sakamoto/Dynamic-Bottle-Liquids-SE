@@ -9,8 +9,8 @@ struct ForwardBindings {
     ComPtr<ID3D11ShaderResourceView> textures[4],sunShadow;ComPtr<ID3D11SamplerState> samplers[5];
     UINT stride{},offset{},indexOffset{};DXGI_FORMAT indexFormat{};
     ComPtr<ID3D11DeviceContext1> extended;UINT vsFirst[3]{},vsCount[3]{},psFirst[3]{},psCount[3]{};
-    void read(ID3D11DeviceContext* c,ID3D11DeviceContext1* known=nullptr,bool ownBottle=false){
-        extended=known;if(!extended)c->QueryInterface(IID_PPV_ARGS(&extended));
+    void read(ID3D11DeviceContext* c,bool ownBottle=false){
+        extended=ExtendedContext(c);
         c->IAGetVertexBuffers(0,1,vertex.ReleaseAndGetAddressOf(),&stride,&offset);
         c->IAGetIndexBuffer(index.ReleaseAndGetAddressOf(),&indexFormat,&indexOffset);
         ID3D11Buffer* v[3]{},*p[3]{};
@@ -78,8 +78,8 @@ struct ForwardDraws {
         bool clusteredLighting=false,const NativeConstantSlice* pendingGlassColor=nullptr,float cameraDistance=0.f,ID3D11RasterizerState* drawRaster=nullptr){
         if(used==records.size())records.emplace_back();auto& r=records[used];
         r.instance=0;if(dblui::Extensive()&&name){r.profileName=name;r.instance=instance;}
-        if(cachedContext.Get()!=c){cachedContext=c;device.Reset();extended.Reset();c->GetDevice(&device);c->QueryInterface(IID_PPV_ARGS(&extended));}
-        if(captured)r.state=std::move(*captured);else r.state.read(c,extended.Get(),optimized&&bottleData);
+        if(cachedContext.Get()!=c){cachedContext=c;device.Reset();c->GetDevice(&device);extended=ExtendedContext(c);}
+        if(captured)r.state=std::move(*captured);else r.state.read(c,optimized&&bottleData);
         const bool csActive=clusteredLighting&&r.state.csStrict&&
             communityLighting.capture(c,r.state.extended.Get(),pendingGlassColor,glassColor);
         const bool capturedGlass=pendingGlassColor&&captureGlassColor(c,*pendingGlassColor);
@@ -174,11 +174,10 @@ struct ForwardDraws {
     }
     void draw(ID3D11DeviceContext* c,DrawFn original,ID3D11RenderTargetView* target,
         ID3D11DepthStencilView* sceneDepth,ID3D11DepthStencilView* nearestDepth,ID3D11BlendState* opaque,ID3D11DepthStencilState* nearest,
-        const D3D11_VIEWPORT& viewport,bool reverseTarget,bool scaledForward){
+        const D3D11_VIEWPORT& viewport,bool reverseTarget,bool scaledForward,bool allowPartialCopy=true){
         auto lightLock=communityLighting.watch.Acquire(c);
-        auto* knownExtended=cachedContext.Get()==c?extended.Get():nullptr;
-        CSLightingRestore csRestore(c,communityLighting.ready,knownExtended);
-        OpticalState pipeline(c);ForwardBindings saved;saved.read(c,knownExtended);
+        CSLightingRestore csRestore(c,communityLighting.ready);
+        OpticalState pipeline(c);ForwardBindings saved;saved.read(c);
         GlassSceneColor::Binding glassColorBinding(c,saved.extended.Get(),glassColor.buffer?&glassColor:nullptr);
         struct Restore {ID3D11DeviceContext* c;ForwardBindings& b;~Restore(){b.bind(c);}} restore{c,saved};
         V4 info{},view{};
@@ -192,7 +191,7 @@ struct ForwardDraws {
             finishCapture(c);
             dblrefraction::Texels boundedRegion{};
             const dblrefraction::Texels* regionPtr=nullptr;
-            if(hasScreenBounds&&screenBoundsValid&&screenMaxX>=screenMinX&&screenMaxY>=screenMinY){
+            if(allowPartialCopy&&hasScreenBounds&&screenBoundsValid&&screenMaxX>=screenMinX&&screenMaxY>=screenMinY){
                 const int pad=std::max(160,int(0.12f*std::max(viewport.Width,viewport.Height)));
                 boundedRegion={
                     std::clamp(int(std::floor(screenMinX))-pad,vpTexels[0],vpTexels[2]),

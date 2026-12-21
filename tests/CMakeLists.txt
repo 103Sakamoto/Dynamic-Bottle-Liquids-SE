@@ -38,6 +38,8 @@ dbl_test(BottleProjectionTests)
 target_link_libraries(BottleProjectionTests PRIVATE d3d11)
 dbl_test(OpticalComposeTests)
 target_link_libraries(OpticalComposeTests PRIVATE d3d11 d3dcompiler)
+dbl_test(CompatibilityPolicyTests)
+target_link_libraries(CompatibilityPolicyTests PRIVATE d3d11)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(shader_output "${PROJECT_BINARY_DIR}/shaders")

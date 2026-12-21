@@ -9,15 +9,27 @@ struct OpticalState {
     ID3D11ClassInstance* hullClasses[D3D11_SHADER_MAX_INTERFACES]{},*domainClasses[D3D11_SHADER_MAX_INTERFACES]{};
     UINT vertexCount=D3D11_SHADER_MAX_INTERFACES,pixelCount=D3D11_SHADER_MAX_INTERFACES,geometryCount=D3D11_SHADER_MAX_INTERFACES;
     UINT hullCount=D3D11_SHADER_MAX_INTERFACES,domainCount=D3D11_SHADER_MAX_INTERFACES;
+    bool queryClasses=true;
     ComPtr<ID3D11Predicate> predicate;BOOL predicateValue=FALSE;
-    ComPtr<ID3D11InputLayout> input;D3D11_PRIMITIVE_TOPOLOGY topology;
+    ComPtr<ID3D11InputLayout> input;D3D11_PRIMITIVE_TOPOLOGY topology=D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     ComPtr<ID3D11BlendState> blendState;ComPtr<ID3D11DepthStencilState> depthState;ComPtr<ID3D11RasterizerState> rasterState;
     FLOAT factors[4]{};UINT mask{},stencil{},viewportCount=16,scissorCount=16;
     D3D11_VIEWPORT viewports[16]{};D3D11_RECT scissors[16]{};
-    explicit OpticalState(ID3D11DeviceContext* ctx):c(ctx),om(ctx){
+    explicit OpticalState(ID3D11DeviceContext* ctx):c(ctx),om(ctx),queryClasses(!dbl::native_d3d11::IsWrappedImmediateContext(ctx)){
         c->PSGetShaderResources(0,16,resources);c->PSGetSamplers(0,1,&sampler);
-        c->VSGetShader(&vertex,vertexClasses,&vertexCount);c->PSGetShader(&pixel,pixelClasses,&pixelCount);c->GSGetShader(&geometry,geometryClasses,&geometryCount);
-        c->HSGetShader(&hull,hullClasses,&hullCount);c->DSGetShader(&domain,domainClasses,&domainCount);
+        auto sanitize=[](ID3D11ClassInstance* const* arr,UINT& n){
+            if(n>D3D11_SHADER_MAX_INTERFACES||(n&&!arr[0]))n=0;
+        };
+        if(queryClasses){
+            c->VSGetShader(&vertex,vertexClasses,&vertexCount);c->PSGetShader(&pixel,pixelClasses,&pixelCount);c->GSGetShader(&geometry,geometryClasses,&geometryCount);
+            c->HSGetShader(&hull,hullClasses,&hullCount);c->DSGetShader(&domain,domainClasses,&domainCount);
+            sanitize(vertexClasses,vertexCount);sanitize(pixelClasses,pixelCount);sanitize(geometryClasses,geometryCount);
+            sanitize(hullClasses,hullCount);sanitize(domainClasses,domainCount);
+        }else{
+            vertexCount=pixelCount=geometryCount=hullCount=domainCount=0;
+            c->VSGetShader(&vertex,nullptr,nullptr);c->PSGetShader(&pixel,nullptr,nullptr);c->GSGetShader(&geometry,nullptr,nullptr);
+            c->HSGetShader(&hull,nullptr,nullptr);c->DSGetShader(&domain,nullptr,nullptr);
+        }
         c->GetPredication(&predicate,&predicateValue);
         c->IAGetInputLayout(&input);c->IAGetPrimitiveTopology(&topology);
         c->RSGetViewports(&viewportCount,viewports);c->RSGetScissorRects(&scissorCount,scissors);
@@ -29,10 +41,14 @@ struct OpticalState {
     ~OpticalState(){
         ID3D11ShaderResourceView* none[16]{};c->PSSetShaderResources(0,16,none);om.Restore();
         c->PSSetShaderResources(0,16,resources);auto* s=sampler.Get();c->PSSetSamplers(0,1,&s);
-        c->VSSetShader(vertex.Get(),vertexClasses,vertexCount);c->PSSetShader(pixel.Get(),pixelClasses,pixelCount);c->GSSetShader(geometry.Get(),geometryClasses,geometryCount);
-        c->HSSetShader(hull.Get(),hullClasses,hullCount);c->DSSetShader(domain.Get(),domainClasses,domainCount);
+        c->VSSetShader(vertex.Get(),vertexCount?vertexClasses:nullptr,vertexCount);
+        c->PSSetShader(pixel.Get(),pixelCount?pixelClasses:nullptr,pixelCount);
+        c->GSSetShader(geometry.Get(),geometryCount?geometryClasses:nullptr,geometryCount);
+        c->HSSetShader(hull.Get(),hullCount?hullClasses:nullptr,hullCount);
+        c->DSSetShader(domain.Get(),domainCount?domainClasses:nullptr,domainCount);
         c->SetPredication(predicate.Get(),predicateValue);
-        c->IASetInputLayout(input.Get());c->IASetPrimitiveTopology(topology);
+        c->IASetInputLayout(input.Get());
+        if(topology!=D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED)c->IASetPrimitiveTopology(topology);
         c->RSSetViewports(viewportCount,viewports);c->RSSetScissorRects(scissorCount,scissors);
         c->OMSetBlendState(blendState.Get(),factors,mask);c->OMSetDepthStencilState(depthState.Get(),stencil);c->RSSetState(rasterState.Get());
         for(auto* r:resources)if(r)r->Release();
@@ -182,19 +198,23 @@ struct OpticalBuffers {
         ctx->OMSetBlendState(opaque.Get(),nullptr,~0u);ctx->OMSetDepthStencilState(nearest.Get(),0);
         {dblui::GPUCost timing(ctx,dblui::GPUStage::Draw);dblui::LabelDraw(timing.token,name,instance);draw(ctx,count,start,base);}++draws;
     }
-    void replayPreparedForward(ID3D11DepthStencilView* sceneDepth=nullptr){
+    void replayPreparedForward(ID3D11DepthStencilView* sceneDepth=nullptr,bool allowPartialCopy=true){
         // Each batch snapshots MAIN again. Particles can change it between batches.
         forwardDraws.snapshot.blur.invalidate();
         auto* depthState=preparedReverse?reverseNearest.Get():nearest.Get();
         forwardDraws.draw(context.Get(),oldDraw,preparedRT.Get(),sceneDepth?sceneDepth:preparedDS.Get(),nearestDS.Get(),opaque.Get(),
-                         depthState,producerViewport,preparedReverse,preparedScaled);
+                         depthState,producerViewport,preparedReverse,preparedScaled,allowPartialCopy);
         forwardDraws.clear();
         draws=0;
     }
-    void replayBeforeSoftParticles(ID3D11DeviceContext* ctx,uint64_t currentFrame){
+    void replayBeforeSoftParticles(ID3D11DeviceContext* ctx,uint64_t currentFrame,bool allowEarlyReplay=true,bool allowPartialCopy=true){
         if(!draws||prepared!=currentFrame||composed==currentFrame||
            failed||boundaryMissing||particleReplayFailed||!forwardDraws.enabled||!forwardDraws.device)return;
         if(ctx!=context.Get()){particleRejection="draw context";return;}
+        if(!allowEarlyReplay){
+            particleRejection="compatibility mode";
+            return;
+        }
         // Third-party D3D11 context wrappers (e.g. ENB) track active render passes
         // across DrawIndexed. Replaying into nearestDS mid-transparent-pass disturbs
         // wrapper pass state; resolve cleanly at the post-processing boundary instead.
@@ -219,7 +239,7 @@ struct OpticalBuffers {
             dblui::CPUCost compositionCPU(dblui::CPUStage::Compose);
             const auto count=draws;
             // Consume this batch only. Later bottle draws can still use the normal post-processing hook.
-            replayPreparedForward(pass.depth.Get());
+            replayPreparedForward(pass.depth.Get(),allowPartialCopy);
             ++particleBatches;
             particleDraws+=count;
             if(pass.usedRequestedDepthComparison)++particleRequestedDepthBatches;
@@ -234,7 +254,7 @@ struct OpticalBuffers {
             SKSE::log::warn("[DBL-smoke] Early replay failed; retaining post-processing replay: {}",e.what());
         }
     }
-    bool compose(uint64_t currentFrame,ID3D11Resource* verifiedScene,bool beforeUpscaling){
+    bool compose(uint64_t currentFrame,ID3D11Resource* verifiedScene,bool beforeUpscaling,bool allowPartialCopy=true){
         if(prepared!=currentFrame||!draws||composed==currentFrame||!context)return false;
         // After an upscaler runs, MAIN can have the same texture identity but
         // hold display-resolution pixels and depth. Do not replay scaled draws there.
@@ -249,7 +269,7 @@ struct OpticalBuffers {
         // OM state. An explicitly different scene must never authorize replay.
         if(verifiedScene ? verifiedScene!=sourceColor.Get() : resource.Get()!=sourceColor.Get())return false;
         if(forwardDraws.enabled){
-            replayPreparedForward();
+            replayPreparedForward(nullptr,allowPartialCopy);
             composed=currentFrame;return true;
         }
         const auto area=ViewportArea(producerViewport);

@@ -35,6 +35,8 @@ unsigned epoch=0,updates=0,bubbles=0;
 std::uint64_t restingHits=0,restingBuilds=0;
 nuka::SimulationTimings sums{},peaks{};
 std::atomic<int> traceSampleCap{48};
+std::atomic<unsigned> maxActiveBottles{0};
+std::string requestedCompatibilityMode{"auto"};
 void ResetAttribution();
 void Reset(){
  cpuClock.ticks[0]=cpuClock.ticks[1]=cpuClock.ticks[2]=cpuClock.ticks[3]=0;
@@ -112,6 +114,8 @@ static FrameSummary ReadFrameSummary(){double cpu=0,gpu=0;for(double x:costs.cpu
 void RecordRestingPose(bool hit){if(Extensive())++(hit?restingHits:restingBuilds);}
 bool Enabled(){return full.load(std::memory_order_relaxed)||compact.load(std::memory_order_relaxed);}
 int TraceSampleCap(){return traceSampleCap.load(std::memory_order_relaxed);}
+unsigned MaxActiveBottles(){return maxActiveBottles.load(std::memory_order_relaxed);}
+const char* RequestedCompatibilityMode(){return requestedCompatibilityMode.c_str();}
 bool Extensive(){return full.load(std::memory_order_relaxed);}
 static void SetMode(bool detailed,bool brief){
  full.store(detailed,std::memory_order_relaxed);

@@ -4,7 +4,7 @@ struct RefractionCamera {
     NativeConstantSlice camera;
 
     void read(ID3D11DeviceContext* context){
-        context->QueryInterface(IID_PPV_ARGS(&extended));
+        extended=ExtendedContext(context);
         camera.Read(context,extended.Get(),true,12);
         if(!camera.Contains(12))camera={};
     }
