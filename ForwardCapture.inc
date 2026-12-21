@@ -63,8 +63,9 @@ struct ForwardCapture {
         auto* view=chunk.views[slot].Get();c->CSSetUnorderedAccessViews(0,1,&view,nullptr);
         if(csActive){auto* v=chunk.strictViews[slot].Get();c->CSSetUnorderedAccessViews(1,1,&v,nullptr);}
         extended->CSSetConstantBuffers1(0,cbCount,sources,offsets,sizes);c->CSSetShader(csActive?csShader.Get():shader.Get(),nullptr,0);{dblui::GPUCost timing(c,dblui::GPUStage::Prepare);c->Dispatch(1,1,1);}
-        view=previousUAV.Get();c->CSSetUnorderedAccessViews(0,1,&view,nullptr);
-        if(csActive){auto* v=previousStrictUAV.Get();c->CSSetUnorderedAccessViews(1,1,&v,nullptr);}
+        UINT keep=~0u;
+        view=previousUAV.Get();c->CSSetUnorderedAccessViews(0,1,&view,&keep);
+        if(csActive){auto* v=previousStrictUAV.Get();c->CSSetUnorderedAccessViews(1,1,&v,&keep);}
         extended->CSSetConstantBuffers1(0,cbCount,previousCB,first,count);c->CSSetShader(previousShader.Get(),instances,instanceCount);
         for(auto* b:previousCB)if(b)b->Release();for(UINT i=0;i<instanceCount;++i)instances[i]->Release();
         UINT base=UINT(slot)*stride/16;

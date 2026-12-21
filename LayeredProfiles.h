@@ -28,28 +28,44 @@ struct ProfileDocuments {
     nlohmann::json values=nlohmann::json::array();
     std::map<std::string,std::filesystem::path> source;
     std::vector<std::filesystem::path> files;
+    std::vector<std::string> warnings;
     size_t overrides=0;
 };
+inline std::string PathToUtf8(const std::filesystem::path& path){
+    const auto utf8=path.u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()),utf8.size());
+}
+inline std::wstring LowerWide(std::wstring value){
+    for(auto& c:value)if(c>=L'A'&&c<=L'Z')c=wchar_t(c-L'A'+L'a');
+    return value;
+}
 inline std::string Lower(std::string value){
     for(auto& c:value)c=char(std::tolower(static_cast<unsigned char>(c)));
     return value;
 }
 // Startup-only merge. Names match the case-sensitive NIF tags used by the renderer.
 // Later files override only explicitly supplied fields. Arrays/objects are atomic.
-inline ProfileDocuments ReadProfiles(const std::filesystem::path& base){
-    ProfileDocuments result;result.files.push_back(base);
+inline ProfileDocuments ReadProfiles(const std::filesystem::path& base,bool isolateLayers=false){
+    ProfileDocuments result;
     const auto folder=base.parent_path()/"profiles.d";
     std::vector<std::filesystem::path> patches;
-    if(std::filesystem::exists(folder))
-        for(const auto& entry:std::filesystem::directory_iterator(folder))
-            if(entry.is_regular_file()&&Lower(entry.path().extension().string())==".json")patches.push_back(entry.path());
+    std::error_code ec;
+    if(std::filesystem::is_directory(folder,ec))
+        for(const auto& entry:std::filesystem::directory_iterator(folder,ec))
+            if(entry.is_regular_file(ec)&&LowerWide(entry.path().extension().wstring())==L".json")patches.push_back(entry.path());
     std::sort(patches.begin(),patches.end(),[](const auto& a,const auto& b){
-        const auto x=Lower(a.filename().string()),y=Lower(b.filename().string());
-        return x==y?a.filename().string()<b.filename().string():x<y;
+        const auto ax=a.filename().wstring(),by=b.filename().wstring();
+        const auto x=LowerWide(ax),y=LowerWide(by);
+        return x==y?ax<by:x<y;
     });
-    result.files.insert(result.files.end(),patches.begin(),patches.end());
+    std::vector<std::filesystem::path> candidates;
+    candidates.reserve(1+patches.size());
+    candidates.push_back(base);
+    candidates.insert(candidates.end(),patches.begin(),patches.end());
     std::map<std::string,size_t> indices;
-    for(const auto& path:result.files){
+    for(size_t fileIdx=0;fileIdx<candidates.size();++fileIdx){
+        const auto& path=candidates[fileIdx];
+        const bool isLayer=fileIdx>0;
         try{
             std::ifstream input(path);if(!input)throw std::runtime_error("Cannot open file");
             auto rows=nlohmann::json::parse(input);
@@ -61,12 +77,23 @@ inline ProfileDocuments ReadProfiles(const std::filesystem::path& base){
                 if(!name.starts_with("DBL_SSE_")||name.size()==8)throw std::runtime_error("Invalid runtime profile tag: "+name);
                 if(!seen.insert(name).second)throw std::runtime_error("Duplicate profile in one file: "+name);
                 for(auto it=row.begin();it!=row.end();++it)if(it.value().is_null())throw std::runtime_error(name+": null is not a setting override ("+it.key()+")");
+            }
+            for(const auto& row:rows){
+                auto name=row.at("name").get<std::string>();
                 if(auto found=indices.find(name);found!=indices.end()){
                     result.values[found->second].update(row);++result.overrides;
                 }else{indices.emplace(name,result.values.size());result.values.push_back(row);}
                 result.source[name]=path;
             }
-        }catch(const std::exception& e){throw std::runtime_error(path.string()+": "+e.what());}
+            result.files.push_back(path);
+        }catch(const std::exception& e){
+            const auto msg=PathToUtf8(path)+": "+e.what();
+            if(isolateLayers&&isLayer){
+                result.warnings.push_back(msg);
+                continue;
+            }
+            throw std::runtime_error(msg);
+        }
     }
     return result;
 }

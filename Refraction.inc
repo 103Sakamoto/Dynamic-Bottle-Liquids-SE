@@ -22,8 +22,10 @@ struct SceneSnapshot {
         if(!refresh&&count==1&&bool(camera)==(sharedInfo.x>=3)&&blur.reverse==reverseDepth(ctx)&&sharedFrame==frame&&rt==sharedTarget&&ds==sharedDepth&&memcmp(&vp,&sharedViewport,sizeof(vp))==0){
             // A later bottle may be the first one requesting downsampled color.
             // SharedBlur independently gates actual mip work to once per source/frame.
-            ComPtr<ID3D11Resource> resource;rt->GetResource(&resource);ComPtr<ID3D11Texture2D> texture;
-            if(SUCCEEDED(resource.As(&texture)))blur.build(ctx,colorView.Get(),sampledDepth(),texture.Get(),width,height,sharedArea,camera);
+            if(downsampleRequestedFrame==frame){
+                ComPtr<ID3D11Resource> resource;rt->GetResource(&resource);ComPtr<ID3D11Texture2D> texture;
+                if(SUCCEEDED(resource.As(&texture)))blur.build(ctx,colorView.Get(),sampledDepth(),texture.Get(),width,height,sharedArea,camera);
+            }else blur.valid=false;
             info=sharedInfo;area=sharedArea;return true;
         }
         sharedFrame=~0ull;
@@ -49,11 +51,17 @@ struct SceneSnapshot {
         return depthView.Get();
     }
     bool usingNativeDepth=false;
+    bool colorInitialized=false;
+    bool copiedLimitedRegion=false;
     UINT width{},height{};DXGI_FORMAT colorFormat{},depthFormat{};
     bool capture(ID3D11DeviceContext* ctx,V4& info,V4& viewport,bool immutableDepth=false,bool skipBlur=false,
-                 const RefractionCamera* camera=nullptr,std::optional<bool> reverseTarget=std::nullopt,bool scaledForward=false) {
-        info={};ComPtr<ID3D11RenderTargetView> rt;ComPtr<ID3D11DepthStencilView> ds;
-        ctx->OMGetRenderTargets(1,&rt,&ds);if(!rt||!ds){status="missing color or depth target";return false;}
+                 const RefractionCamera* camera=nullptr,std::optional<bool> reverseTarget=std::nullopt,bool scaledForward=false,
+                 const dblrefraction::Texels* regionOverride=nullptr,
+                 ID3D11RenderTargetView* explicitRT=nullptr,ID3D11DepthStencilView* explicitDS=nullptr) {
+        copiedLimitedRegion=false;
+        info={};ComPtr<ID3D11RenderTargetView> rt=explicitRT;ComPtr<ID3D11DepthStencilView> ds=explicitDS;
+        if(!rt||!ds)ctx->OMGetRenderTargets(1,rt.ReleaseAndGetAddressOf(),ds.ReleaseAndGetAddressOf());
+        if(!rt||!ds){status="missing color or depth target";return false;}
         D3D11_RENDER_TARGET_VIEW_DESC rv{};rt->GetDesc(&rv);
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};ds->GetDesc(&dv);
         if(rv.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||rv.Texture2D.MipSlice||dv.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D||dv.Texture2D.MipSlice){status=std::format("view color format={} dimension={} mip={}; depth format={} dimension={} mip={}",int(rv.Format),int(rv.ViewDimension),rv.Texture2D.MipSlice,int(dv.Format),int(dv.ViewDimension),dv.Texture2D.MipSlice);return false;}
@@ -75,10 +83,11 @@ struct SceneSnapshot {
         ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
         if(width!=cd.Width||height!=cd.Height||colorFormat!=rv.Format||depthFormat!=df){
             color.Reset();colorView.Reset();depth.Reset();depthView.Reset();
-            spareDepth.Reset();spareDepthView.Reset();depthLoaned=false;
+            spareDepth.Reset();spareDepthView.Reset();depthLoaned=false;colorInitialized=false;
             width=cd.Width;height=cd.Height;colorFormat=rv.Format;depthFormat=df;
         }
         if(!color||!colorView){
+            colorInitialized=false;
             cd.Format=rv.Format;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_SHADER_RESOURCE;cd.CPUAccessFlags=cd.MiscFlags=0;
             check(device->CreateTexture2D(&cd,nullptr,color.ReleaseAndGetAddressOf()));
             check(device->CreateShaderResourceView(color.Get(),nullptr,colorView.ReleaseAndGetAddressOf()));
@@ -105,30 +114,58 @@ struct SceneSnapshot {
         }
         viewport=ViewportArea(vp);
         // The verified pre-upscale forward shader clamps every scene-color tap
-        // to this viewport. Other consumers retain their full scene capture.
+        // to the active capture bounds (full viewport or padded bottle subregion).
         const auto texels=SceneViewportBuffer::texels(viewport);
-        const bool copyViewport=scaledForward&&!camera&&cd.Format==rv.Format&&
+        const bool limitMipSubregion=regionOverride!=nullptr&&!camera&&
+            (*regionOverride)[0]>=texels[0]&&(*regionOverride)[1]>=texels[1]&&
+            (*regionOverride)[2]>=(*regionOverride)[0]&&(*regionOverride)[3]>=(*regionOverride)[1]&&
+            (*regionOverride)[2]<=texels[2]&&(*regionOverride)[3]<=texels[3]&&
+            4ull*((*regionOverride)[2]-(*regionOverride)[0]+1)*((*regionOverride)[3]-(*regionOverride)[1]+1)<=
+                3ull*(texels[2]-texels[0]+1)*(texels[3]-texels[1]+1);
+        const auto& copyArea=limitMipSubregion?*regionOverride:texels;
+        const bool copySubregion=(scaledForward||limitMipSubregion)&&colorInitialized&&!camera&&cd.Format==rv.Format&&
             (rv.Format==DXGI_FORMAT_R11G11B10_FLOAT||rv.Format==DXGI_FORMAT_R16G16B16A16_FLOAT)&&
-            texels[0]>=0&&texels[1]>=0&&texels[2]>=texels[0]&&texels[3]>=texels[1]&&
-            unsigned(texels[2])<width&&unsigned(texels[3])<height&&
-            4ull*(texels[2]-texels[0]+1)*(texels[3]-texels[1]+1)<=3ull*width*height;
+            copyArea[0]>=0&&copyArea[1]>=0&&copyArea[2]>=copyArea[0]&&copyArea[3]>=copyArea[1]&&
+            unsigned(copyArea[2])<width&&unsigned(copyArea[3])<height&&
+            4ull*(copyArea[2]-copyArea[0]+1)*(copyArea[3]-copyArea[1]+1)<=3ull*width*height;
         {dblui::GPUCost timing(ctx,dblui::GPUStage::Prepare);
-        if(copyViewport){
-            const D3D11_BOX region{UINT(texels[0]),UINT(texels[1]),0,UINT(texels[2]+1),UINT(texels[3]+1),1};
+        if(copySubregion){
+            const UINT left=UINT(copyArea[0]>0?copyArea[0]-1:0);
+            const UINT top=UINT(copyArea[1]>0?copyArea[1]-1:0);
+            const UINT right=std::min<UINT>(width,UINT(copyArea[2])+2);
+            const UINT bottom=std::min<UINT>(height,UINT(copyArea[3])+2);
+            const D3D11_BOX region{left,top,0,right,bottom,1};
             ctx->CopySubresourceRegion(color.Get(),0,region.left,region.top,0,ct.Get(),0,&region);
+            copiedLimitedRegion=limitMipSubregion;
             static bool reported=false;
             if(!reported){reported=true;SKSE::log::info("[DBL-refraction-viewport] Copied color {}x{} in {}x{}",
                 region.right-region.left,region.bottom-region.top,width,height);}
-        }else ctx->CopyResource(color.Get(),ct.Get());
+        }else{
+            ctx->CopyResource(color.Get(),ct.Get());
+            colorInitialized=true;
+        }
         ++captures;
         if(!usingNativeDepth)ctx->CopyResource(depth.Get(),dt.Get());}
         // A replay knows the depth order at capture. The live state at the
         // post-processing stage may belong to a fullscreen or volumetric pass.
         blur.reverse=reverseTarget?*reverseTarget:reverseDepth(ctx);
-        if(!skipBlur)blur.build(ctx,colorView.Get(),sampledDepth(),ct.Get(),width,height,viewport,camera,copyViewport);
+        if(!skipBlur)blur.build(ctx,colorView.Get(),sampledDepth(),ct.Get(),width,height,viewport,camera,
+                                copySubregion||limitMipSubregion,limitMipSubregion?regionOverride:nullptr);
         status="active";info={(blur.reverse?2.f:1.f)+(camera?2.f:0.f),float(width),float(height),4};return true;
     }
     ID3D11ShaderResourceView* sampledDepth()const{return usingNativeDepth?nativeDepthView.Get():depthView.Get();}
+    void releaseExternal(){
+        sharedFrame=~0ull;sharedTarget.Reset();sharedDepth.Reset();
+        nativeDepth.Reset();nativeDepthView.Reset();usingNativeDepth=false;
+        depthLoaned=false;blur.releaseExternal();
+    }
+    void resetAll(){
+        releaseExternal();
+        color.Reset();colorView.Reset();depth.Reset();depthView.Reset();
+        spareDepth.Reset();spareDepthView.Reset();colorInitialized=false;copiedLimitedRegion=false;
+        blur.release();
+        width=height=0;colorFormat=depthFormat=DXGI_FORMAT_UNKNOWN;
+    }
 } sceneSnapshot;
 SceneSnapshot nativeGlassSnapshot;
 
@@ -141,6 +178,8 @@ struct InventoryScene {
     D3D11_TEXTURE2D_DESC description{};
     UINT mipLevels=1;
     uint64_t capturedFrame=~0ull;
+
+    void reset(){color.Reset();view.Reset();description={};mipLevels=1;capturedFrame=~0ull;}
 
     static bool MatchingEncoding(DXGI_FORMAT a,DXGI_FORMAT b){
         return a==b||

@@ -1,11 +1,11 @@
 #pragma once
+#include "OMTargetsGuard.h"
 // Pair the liquid draw with the original transparent glass draw. Never write
 // auxiliary ENB/CS targets. Depth is read-only by default; the opt-in opaque
 // liquid-entry shader writes physical liquid depth to occlude inner glass.
 struct NativeGlassBinding {
     ID3D11DeviceContext* context;
-    ID3D11RenderTargetView* targets[8]{};
-    ID3D11DepthStencilView* depth=nullptr;
+    OMTargetsGuard om;
     ComPtr<ID3D11ShaderResourceView> diffuse,previousGlow,originalWear;
     bool glowBound=false;
     bool wearBound=false;
@@ -28,9 +28,9 @@ struct NativeGlassBinding {
             context->PSSetShaderResources(3,1,&glow);
             glowBound=true;
         }
-        context->OMGetRenderTargets(8,targets,&depth);
+        om.Capture(context);
         context->PSGetShaderResources(0,1,&diffuse);
-        context->OMSetRenderTargets(1,targets,depth);
+        context->OMSetRenderTargets(1,om.targets,om.depth.Get());
         if(keepGlassTexture){
             context->PSGetShaderResources(10,1,&originalWear);
             auto* wear=diffuse.Get();
@@ -43,7 +43,6 @@ struct NativeGlassBinding {
         if(glowBound){auto* old=previousGlow.Get();context->PSSetShaderResources(3,1,&old);}
         if(wearBound){auto* old=originalWear.Get();context->PSSetShaderResources(10,1,&old);}
         auto* original=diffuse.Get();context->PSSetShaderResources(0,1,&original);
-        context->OMSetRenderTargets(8,targets,depth);
-        for(auto* t:targets)if(t)t->Release();if(depth)depth->Release();
+        om.Restore();
     }
 };

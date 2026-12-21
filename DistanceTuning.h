@@ -29,5 +29,5 @@ struct DistanceTuning {
  }};
  // Outer glass does not require a moving liquid simulation or dense trace.
  static float LiquidActivity(const std::array<float,20>& weights){float result=0;for(int k=1;k<7;++k)result=std::max(result,weights[k]);return result;}
- float Weight(int i,float distance)const{auto r=ranges[i];if(!r.enabled)return 1;float t=std::clamp((distance-r.start)/(r.end-r.start),0.f,1.f);return 1-t*t*(3-2*t);}
+ float Weight(int i,float distance)const{auto r=ranges[i];if(!r.enabled)return 1;if(r.end<=r.start)return distance>=r.end?0.f:1.f;float t=std::clamp((distance-r.start)/(r.end-r.start),0.f,1.f);return 1-t*t*(3-2*t);}
 };

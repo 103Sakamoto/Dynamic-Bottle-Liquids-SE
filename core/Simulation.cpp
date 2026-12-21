@@ -26,13 +26,35 @@ static bool SurfacePairSeparated(float squaredDistance,float target){
     return squaredDistance>target*target*(1.f+4*std::numeric_limits<float>::epsilon());
 }
 static float CrossSection(const Constants& c,float x,float y){
-    if(c.cavityPlanes[0].w<3)return std::hypot(x,y);
-    float support=0;for(int i=0;i<int(c.cavityPlanes[0].w);++i)
+    if(c.cavityPlanes[0].w<3){
+        if(c.cavityPlanes[0].w>1.5f){
+            const float qx=x*c.cavityPlanes[0].x+y*c.cavityPlanes[0].y;
+            const float qy=x*c.cavityPlanes[1].x+y*c.cavityPlanes[1].y;
+            return std::sqrt(qx*qx+qy*qy);
+        }
+        return std::sqrt(x*x+y*y);
+    }
+    float support=0;
+    if(c.cavityPlanes[1].w>.5f){
+        const int half=int(c.cavityPlanes[0].w)>>1;
+        for(int i=0;i<half;++i)
+            support=std::max(support,std::abs(x*c.cavityPlanes[i].x+y*c.cavityPlanes[i].y));
+        return support;
+    }
+    for(int i=0;i<int(c.cavityPlanes[0].w);++i)
         support=std::max(support,x*c.cavityPlanes[i].x+y*c.cavityPlanes[i].y);
     return support;
 }
 static Vec SectionNormal(const Constants& c,float x,float y){
-    if(c.cavityPlanes[0].w<3)return Normalize({x,y,0});
+    if(c.cavityPlanes[0].w<3){
+        if(c.cavityPlanes[0].w>1.5f){
+            const float qx=x*c.cavityPlanes[0].x+y*c.cavityPlanes[0].y;
+            const float qy=x*c.cavityPlanes[1].x+y*c.cavityPlanes[1].y;
+            return Normalize({qx*c.cavityPlanes[0].x+qy*c.cavityPlanes[1].x,
+                              qx*c.cavityPlanes[0].y+qy*c.cavityPlanes[1].y,0});
+        }
+        return Normalize({x,y,0});
+    }
     float best=-1e30f;Vec normal{1,0,0};
     for(int i=0;i<int(c.cavityPlanes[0].w);++i){auto plane=c.cavityPlanes[i];float d=x*plane.x+y*plane.y;if(d>best){best=d;normal={plane.x,plane.y,0};}}
     return Normalize(normal);
@@ -45,7 +67,8 @@ static V4 MeniscusGeometry(const Constants& c,Vec p){
     return {wall,r,0,0};
 }
 static float MeniscusFromGeometry(const Constants& c,V4 g){
-    float width=(.35f+std::min(.35f*c.viscousSurface.y,g.y*.15f))*(1+c.viscousSurface.w),height=.06f+std::min(.06f*c.viscousSurface.x,g.y*.03f);
+    float width=std::max((.35f+std::min(.35f*c.viscousSurface.y,g.y*.15f))*(1+c.viscousSurface.w),1e-4f);
+    float height=.06f+std::min(.06f*c.viscousSurface.x,g.y*.03f);
     float t=std::clamp(1.f-g.x/width,0.f,1.f);
     return height*t*t*t;
 }
@@ -91,25 +114,25 @@ void MakeSamples(Settings& s){
 }
 float MeniscusHeight(const Constants& c,Vec p){
     float bottom=c.rings[0].x,top=c.rings[c.ringCount-1].x;
-    float wall=std::min(Radius(c,std::clamp(p.z,bottom,top))-CrossSection(c,p.x,p.y),std::min(p.z-bottom,top-p.z));
-    // Match LiquidCore.inc; cached samples retain volume conservation.
     float r=Radius(c,std::clamp(p.z,bottom,top));
-    float width=(.35f+std::min(.35f*c.viscousSurface.y,r*.15f))*(1+c.viscousSurface.w),height=.06f+std::min(.06f*c.viscousSurface.x,r*.03f);
+    float wall=std::min(r-CrossSection(c,p.x,p.y),std::min(p.z-bottom,top-p.z));
+    // Match LiquidCore.inc; cached samples retain volume conservation.
+    float width=std::max((.35f+std::min(.35f*c.viscousSurface.y,r*.15f))*(1+c.viscousSurface.w),1e-4f),height=.06f+std::min(.06f*c.viscousSurface.x,r*.03f);
     float t=std::clamp(1.f-wall/width,0.f,1.f);
     return height*t*t*t;
 }
 static float MeniscusHeightHinted(const Constants& c,Vec p,int& hint){
     float bottom=c.rings[0].x,top=c.rings[c.ringCount-1].x;
-    float wall=std::min(RadiusHinted(c,std::clamp(p.z,bottom,top),hint)-CrossSection(c,p.x,p.y),std::min(p.z-bottom,top-p.z));
-    // Match LiquidCore.inc; cached samples retain volume conservation.
     float r=RadiusHinted(c,std::clamp(p.z,bottom,top),hint);
-    float width=(.35f+std::min(.35f*c.viscousSurface.y,r*.15f))*(1+c.viscousSurface.w),height=.06f+std::min(.06f*c.viscousSurface.x,r*.03f);
+    float wall=std::min(r-CrossSection(c,p.x,p.y),std::min(p.z-bottom,top-p.z));
+    // Match LiquidCore.inc; cached samples retain volume conservation.
+    float width=std::max((.35f+std::min(.35f*c.viscousSurface.y,r*.15f))*(1+c.viscousSurface.w),1e-4f),height=.06f+std::min(.06f*c.viscousSurface.x,r*.03f);
     float t=std::clamp(1.f-wall/width,0.f,1.f);
     return height*t*t*t;
 }
 // Coupling two cached sine modes adds sum/difference crests without more trig.
 static float WaveSum(float u,float v,float a,float b){return a*u+b*v+.35f*(std::abs(a)+std::abs(b))*u*v;}
-static float Wave(Vec p,float time,float amplitude,float secondary,float frequency,float medium,const Constants& c){if(c.tunedInfo.x>0)return TunedWave(c,p,amplitude,secondary,medium);if(amplitude==0&&secondary==0&&medium==0)return 0;return WaveSum(std::sin((.8f*p.x+.6f*p.y)*frequency+time*3),std::sin((-.48f*p.x+.64f*p.y+.6f*p.z)*frequency*1.73f-time*5.1f),amplitude,secondary)+medium*std::sin((.36f*p.x-.48f*p.y+.8f*p.z)*frequency*2.35f+time*4.2f+1.1f);}
+static float Wave(Vec p,float time,float amplitude,float secondary,float frequency,float medium,const Constants& c){if(amplitude==0&&secondary==0&&medium==0)return 0;if(c.tunedInfo.x>0)return TunedWave(c,p,amplitude,secondary,medium);return WaveSum(std::sin((.8f*p.x+.6f*p.y)*frequency+time*3),std::sin((-.48f*p.x+.64f*p.y+.6f*p.z)*frequency*1.73f-time*5.1f),amplitude,secondary)+medium*std::sin((.36f*p.x-.48f*p.y+.8f*p.z)*frequency*2.35f+time*4.2f+1.1f);}
 #include "SurfaceTuning.inc"
 static float WaveSlope(const Constants& c,float a,float b,float medium,float frequency){
     if(c.tunedInfo.x>0){float result=0,amplitudes[]={a,b,medium};for(int i=0;i<3;++i){auto k=c.tunedModes[i];float bound=std::abs(amplitudes[i]);if(i<2)bound+=c.tunedInfo.y*.35f*(std::abs(a)+std::abs(b));result+=bound*Length({k.x,k.y,k.z});}return result;}
@@ -124,7 +147,7 @@ static bool RetainSurfaceBubble(const Settings& s,Motion& m,Vec position,float r
     float lifetime=std::max(.13f,s.surfaceLifetime+variation);
     m.surfaceBubbles.push_back({position,radius,0,radius,lifetime});++m.foamRetained;return true;
 }
-static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec acceleration,Vec up,float dt,bool detail){
+static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec acceleration,Vec up,float dt,bool detail,const ViscosityResponse& visc){
     m.shakingBirths=0;
     if(!detail||s.shakingBubbles<=0||s.fill<=0||s.fill>=1||s.samples.empty()){
         m.shaking.clear();m.shakeActivity=m.shakeCredit=m.previousShakeDrive=m.shakeBurstCooldown=0;
@@ -134,7 +157,7 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
     const float span=c.rings[c.ringCount-1].x-c.rings[0].x;
     auto trigger=UpdateBubbleTrigger(m,span,dt);float drive=trigger.drive;
     m.shakeActivity+=(drive-m.shakeActivity)*(1-std::exp(-dt/(drive>m.shakeActivity?.015f:.09f)));
-    m.flowEnergy=std::max(m.shakeActivity*Viscosity(s.viscosity).excitation,m.flowEnergy*std::exp(-dt/(.45f*Viscosity(s.viscosity).flow)));
+    m.flowEnergy=std::max(m.shakeActivity*visc.excitation,m.flowEnergy*std::exp(-dt/(.45f*visc.flow)));
     m.shakeBurstCooldown=std::max(0.f,m.shakeBurstCooldown-dt);
     bool burst=drive>.55f&&m.shakeBurstCooldown==0&&(m.previousShakeDrive<.3f||trigger.reversal);
     // A gentle qualified vertical stroke may last only a few updates. Give its
@@ -146,7 +169,7 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
     const Vec normal{c.plane.x,c.plane.y,c.plane.z};
     const float primary=c.wave.x*c.waveDetail.y,secondary=c.waveDetail.x*c.waveDetail.z;
     const BubbleFlow flow(c,m,up,acceleration);
-    auto clearance=[&](Vec q){return c.plane.w-Dot(q,normal)+Wave(q,m.time*s.waveTimeScale,primary,secondary,s.waveFrequency,c.wave.w,c);};
+    auto clearance=[&](Vec q){return c.plane.w-Dot(q,normal)+Wave(q,c.wave.z,primary,secondary,s.waveFrequency,c.wave.w,c);};
     auto walls=[&](Vec q,float radius){
         if(q.z-radius<c.rings[0].x||q.z+radius>c.rings[c.ringCount-1].x)return false;
         float inner=std::min({Radius(c,q.z-radius),Radius(c,q.z),Radius(c,q.z+radius)});
@@ -170,12 +193,13 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
     };
     int steps=std::max(1,int(std::ceil(dt*120)));float h=dt/steps;
     for(auto& p:m.shaking){
-        const float lifetime=ShakingLifetime(p.phase)/Viscosity(s.viscosity).rise;
+        const float lifetime=ShakingLifetime(p.phase)/visc.rise;
         float size=std::clamp(p.baseRadius/.3f,0.f,1.f);
         float response=1-std::exp(-h/(.012f+.035f*size));
+        const float riseSpeed=span*(.30f+.70f*size)*visc.rise;
         for(int step=0;step<steps;step++){
         p.age+=h;
-        p.velocity=p.velocity+(flow.Target(p.position,span*(.30f+.70f*size)*Viscosity(s.viscosity).rise)-p.velocity)*response;
+        p.velocity=p.velocity+(flow.Target(p.position,riseSpeed)-p.velocity)*response;
         const Vec previousPosition=p.position;
         p.position=p.position+p.velocity*h;
         if(!contain(p)){
@@ -195,7 +219,7 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
         }
         if(p.age<lifetime&&p.radius>.001f)DeformBubble(p,flow,p.phase,m.time,dt);
     }
-    std::erase_if(m.shaking,[&](const auto& p){if(p.age>=ShakingLifetime(p.phase)/Viscosity(s.viscosity).rise){++m.shakeTimedOut;return true;}return p.radius<.001f;});
+    std::erase_if(m.shaking,[&](const auto& p){if(p.radius<.001f)return true;if(p.age>=ShakingLifetime(p.phase)/visc.rise){++m.shakeTimedOut;return true;}return false;});
     const float excitation=std::clamp(std::min(m.shakeActivity,drive),0.f,1.f);
     const int cap=std::min(int(m.bubbleLimits.shaking),8+int(std::ceil(56*excitation)));
     if(excitation>.025f&&m.emissionValid){
@@ -206,17 +230,18 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
         m.shakeCredit-=std::floor(m.shakeCredit);
         std::uniform_real_distribution<float> random(0,1);
         float maximum=std::min(.3f,c.rings[0].z*.12f);
+        const float slopeFactor=1+WaveSlope(c,c.wave.x,c.waveDetail.x,c.wave.w,s.waveFrequency);
         for(int i=0;i<births;i++){
             float category=random(m.shakeRandom),variation=random(m.shakeRandom);
             float radius=maximum*ShakingRadiusFraction(trigger.sizeSpeed,category,variation);
             float bound=radius*BubbleStretchLimit(radius);
+            const float margin=bound*slopeFactor;
             for(int attempt=0;attempt<24;attempt++){
             auto sample=s.samples[std::min(s.samples.size()-1,size_t(random(m.shakeRandom)*s.samples.size()))];
             Vec q{sample.x,sample.y,sample.z};
-            float margin=bound*(1+WaveSlope(c,c.wave.x,c.waveDetail.x,c.wave.w,s.waveFrequency));
             float depth=clearance(q);
             if(!walls(q,bound)||depth<margin||depth>span*.28f+bound)continue;
-            bool overlaps=false;for(const auto& p:m.shaking)if(Length(q-p.position)<(radius+p.baseRadius)*.75f){overlaps=true;break;}
+            bool overlaps=false;for(const auto& p:m.shaking){Vec d=q-p.position;float limit=(radius+p.baseRadius)*.75f;if(Dot(d,d)<limit*limit){overlaps=true;break;}}
             if(overlaps)continue;
             Vec velocity=flow.Target(q,span*.5f)-normal*(span*.8f);
             m.shaking.push_back({q,ShakeLimit(velocity,span*3),radius*.25f,radius,0,random(m.shakeRandom)*6.2831853f});++m.shakingBirths;break;
@@ -227,7 +252,11 @@ static void ShakingBubbles(const Settings& s,Motion& m,Constants& c,Vec accelera
 Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,bool detail,bool held,float motionWeight,SimulationTimings* timings){
     SimulationStageTimer timer(timings);
     ApplyBubbleLimits(m,m.bubbleLimits);
-    Constants c=s.base;up=Normalize(up);dt=std::clamp(dt,0.f,.05f);
+    Constants c=s.base;
+    if(!std::isfinite(up.x)||!std::isfinite(up.y)||!std::isfinite(up.z)||Dot(up,up)<1e-12f)up={0,0,1};
+    else up=Normalize(up);
+    if(!std::isfinite(acceleration.x)||!std::isfinite(acceleration.y)||!std::isfinite(acceleration.z))acceleration={};
+    dt=std::isfinite(dt)?std::clamp(dt,0.f,.05f):0.f;
     auto visc=Viscosity(s.viscosity);auto waveVisc=ViscousWaves(s.viscosity);Vec surfaceUp=up;
     if(s.viscosity>0){
         if(!m.liquidUpValid){m.liquidUp=up;m.liquidUpValid=true;m.rimHeight=visc.height-1;}
@@ -247,7 +276,9 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         c.wetTuning.w*=visc.film*(1+2*coating);
     }
     float shakeDrive=0,sloshFrequency=6.2831853f*s.frequency;
-    if(s.previewTuning)UpdateTunedSection(s,m,Normalize(surfaceUp+m.slosh),dt);
+    const bool restingFlat=dt==0&&!detail&&m.waveEnergy==0&&m.secondaryEnergy==0&&m.mediumEnergy==0&&
+        m.rippleEnergy==0&&Dot(m.slosh,m.slosh)==0&&Dot(m.sloshVelocity,m.sloshVelocity)==0;
+    if(s.previewTuning&&!restingFlat)UpdateTunedSection(s,m,Normalize(surfaceUp+m.slosh),dt);
     if(dt>0){
         // Reject extreme single-update impulses, then integrate in seconds.
         float accelerationLength=Length(acceleration);
@@ -348,15 +379,21 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         if(noiseTarget==0&&m.surfaceNoise<.0001f)m.surfaceNoise=0;
     }
     timer.End(0);
+    // All three non-tuned wave components (3.0, -5.1, 4.2 rad/s) are integer multiples
+    // of 0.3 rad/s, sharing the exact common period 20*pi/3 (~20.943951023931955).
+    constexpr double waveCommonPeriod=20.943951023931955;
+    const float waveClock=float(std::remainder(m.time*double(s.waveTimeScale),waveCommonPeriod));
     bool cachedMeniscusGeometry=s.meniscusRingCount==c.ringCount&&s.sampleMeniscusGeometry.size()==s.samples.size()&&
         std::memcmp(s.meniscusRings.data(),c.rings,sizeof(c.rings))==0&&std::memcmp(s.meniscusPlanes.data(),c.cavityPlanes,sizeof(c.cavityPlanes))==0;
     float height=m.solvedHeight;
-    bool reuse=m.solvedRim==c.viscousSurface.x&&amplitude==0&&m.solvedAmplitude==0&&secondary==0&&m.solvedSecondary==0&&mediumWave==0&&m.solvedMedium==0&&s.fill==m.solvedFill&&
+    bool reuse=m.solvedRim==c.viscousSurface.x&&m.solvedRimWidth==c.viscousSurface.y&&m.solvedMeniscusScale==c.viscousSurface.w&&
+        amplitude==0&&m.solvedAmplitude==0&&secondary==0&&m.solvedSecondary==0&&mediumWave==0&&m.solvedMedium==0&&s.fill==m.solvedFill&&
         normal.x==m.solvedNormal.x&&normal.y==m.solvedNormal.y&&normal.z==m.solvedNormal.z;
     if(!reuse)m.wetGeometryValid=false;
-    m.solvedRim=c.viscousSurface.x;
+    m.solvedRim=c.viscousSurface.x;m.solvedRimWidth=c.viscousSurface.y;m.solvedMeniscusScale=c.viscousSurface.w;
     if(!reuse){
-        auto& values=m.volumeScratch;values.clear();values.reserve(s.samples.size());
+        thread_local std::vector<std::pair<float,float>> values;
+        values.clear();values.reserve(s.samples.size());
         bool cachedTotal=s.sampleRevision>0&&s.sampleWeightCount==s.samples.size();
         float low=1e30f,high=-1e30f;double total=cachedTotal?s.sampleWeightTotal:0;
         const auto* basis=s.previewTuning?m.tunedSamples.get():nullptr;
@@ -365,14 +402,14 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         const auto* mediumBasis=basis?basis->medium.data():nullptr;
         bool cachedWave=!s.previewTuning&&s.sampleWaveBasis.size()==s.samples.size()&&s.sampleMediumBasis.size()==s.samples.size()&&s.sampleWaveFrequency==s.waveFrequency;
         float sx=0,cx=0,sy=0,cy=0,sz=0,cz=0;
-        if((amplitude!=0||secondary!=0||mediumWave!=0)&&cachedWave){sx=std::sin(m.time*s.waveTimeScale*3);cx=std::cos(m.time*s.waveTimeScale*3);sy=std::sin(-m.time*s.waveTimeScale*5.1f);cy=std::cos(-m.time*s.waveTimeScale*5.1f);sz=std::sin(m.time*s.waveTimeScale*4.2f+1.1f);cz=std::cos(m.time*s.waveTimeScale*4.2f+1.1f);}
+        if((amplitude!=0||secondary!=0||mediumWave!=0)&&cachedWave){sx=std::sin(waveClock*3);cx=std::cos(waveClock*3);sy=std::sin(-waveClock*5.1f);cy=std::cos(-waveClock*5.1f);sz=std::sin(waveClock*4.2f+1.1f);cz=std::cos(waveClock*4.2f+1.1f);}
         if(s.previewTuning){sx=std::sin(c.tunedModes[0].w);cx=std::cos(c.tunedModes[0].w);sy=std::sin(c.tunedModes[1].w);cy=std::cos(c.tunedModes[1].w);sz=std::sin(c.tunedModes[2].w);cz=std::cos(c.tunedModes[2].w);}
         for(size_t index=0;index<s.samples.size();index++){
             auto p=s.samples[index];float wave=0;
             if(amplitude!=0||secondary!=0||mediumWave!=0){
                 if(cachedWave){auto b=s.sampleWaveBasis[index];auto d=s.sampleMediumBasis[index];wave=WaveSum(b.x*cx+b.y*sx,b.z*cy+b.w*sy,primaryWave,secondaryWave)+mediumWave*(d.x*cz+d.y*sz);}
                 else if(s.previewTuning){auto b=primaryBasis[index],d=mediumBasis[index];float u=b.x*cx+b.y*sx,v=b.z*cy+b.w*sy;wave=primaryWave*u+secondaryWave*v+mediumWave*(d.x*cz+d.y*sz);if(s.tunedInteraction)wave+=.35f*(std::abs(primaryWave)+std::abs(secondaryWave))*u*v;}
-                else wave=Wave({p.x,p.y,p.z},m.time*s.waveTimeScale,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
+                else wave=Wave({p.x,p.y,p.z},waveClock,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
             }
             float meniscus=s.viscosity<=0&&s.sampleMeniscus.size()==s.samples.size()?s.sampleMeniscus[index]:
                 cachedMeniscusGeometry?MeniscusFromGeometry(c,s.sampleMeniscusGeometry[index]):MeniscusHeight(c,{p.x,p.y,p.z});
@@ -405,7 +442,7 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         }
         m.solvedNormal=normal;m.solvedHeight=height;m.solvedFill=s.fill;m.solvedAmplitude=amplitude;m.solvedMedium=mediumWave;m.solvedSecondary=secondary;
     }
-    c.plane={normal.x,normal.y,normal.z,height};c.wave={amplitude,s.waveFrequency,m.time*s.waveTimeScale,mediumWave};c.waveDetail={secondary,m.waveMix.x,m.waveMix.y,m.surfaceNoise};c.foam=0;
+    c.plane={normal.x,normal.y,normal.z,height};c.wave={amplitude,s.waveFrequency,waveClock,mediumWave};c.waveDetail={secondary,m.waveMix.x,m.waveMix.y,m.surfaceNoise};c.foam=0;
     timer.End(1);
     // A small per-instance wall history records contact, not merely agitation.
     if(!detail||s.fill<=0||s.fill>=1){m.wetFilm.fill(0);c.wetInfo={};}
@@ -434,14 +471,14 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
                 Vec q=cachedWall?Vec{wall.x,wall.y,wall.z}:Vec{directions[k].x*rad*factor,directions[k].y*rad*factor,z};
                 float wave=0;
                 if(primaryWave!=0||secondaryWave!=0||mediumWave!=0){
-                    if(cachedPhase){auto phase=s.wetPhases[row*16+k];wave=WaveSum(std::sin(phase.x+m.time*s.waveTimeScale*3),std::sin(phase.y-m.time*s.waveTimeScale*5.1f),primaryWave,secondaryWave)+mediumWave*std::sin(phase.z+m.time*s.waveTimeScale*4.2f+1.1f);}
+                    if(cachedPhase){auto phase=s.wetPhases[row*16+k];wave=WaveSum(std::sin(phase.x+waveClock*3),std::sin(phase.y-waveClock*5.1f),primaryWave,secondaryWave)+mediumWave*std::sin(phase.z+waveClock*4.2f+1.1f);}
                     else if(cachedTunedPhase){
                         auto phase=m.tunedSamples->wallPhases[row*16+k];
                         float u=std::sin(phase.x+c.tunedModes[0].w),v=std::sin(phase.y+c.tunedModes[1].w),w=std::sin(phase.z+c.tunedModes[2].w);
                         wave=primaryWave*u+secondaryWave*v+mediumWave*w;
                         if(c.tunedInfo.y>0)wave+=.35f*(std::abs(primaryWave)+std::abs(secondaryWave))*u*v;
                     }
-                    else wave=Wave(q,m.time*s.waveTimeScale,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
+                    else wave=Wave(q,waveClock,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
                 }
                 float projection=cachedWallProjection?wallBasis->wallDots[row*16+k]:Dot(q,normal);
                 d=projection-height-wave-(cachedWall&&s.viscosity<=0?wall.w:
@@ -458,11 +495,12 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         std::copy_n(c.cavityPlanes,16,m.wetGeometryPlanes.begin());
         c.wetInfo={exposed,bottom,15/span,0};
     }
+    const float validWaveSlope=WaveSlope(c,amplitude,secondary,mediumWave,s.waveFrequency);
     auto valid=[&](const Particle& p){float r=p.radius;auto q=p.position;if(s.fill<=0||q.z-r<c.rings[0].x||q.z+r>c.rings[c.ringCount-1].x)return false;
         float inner=std::min({Radius(c,q.z-r),Radius(c,q.z),Radius(c,q.z+r)});
-        return CrossSection(c,q.x,q.y)+r<inner&&(s.fill>=1||Dot(q,normal)-Wave(q,m.time*s.waveTimeScale,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c)+r*(1+WaveSlope(c,amplitude,secondary,mediumWave,s.waveFrequency))<height);};
+        return CrossSection(c,q.x,q.y)+r<inner&&(s.fill>=1||Dot(q,normal)-Wave(q,waveClock,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c)+r*(1+validWaveSlope)<height);};
     timer.End(2);
-    ShakingBubbles(s,m,c,acceleration,up,dt,detail);
+    ShakingBubbles(s,m,c,acceleration,up,dt,detail,visc);
     timer.End(3);
     const BubbleFlow bubbleFlow(c,m,up,acceleration);
     {
@@ -472,6 +510,7 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
     if(dt>0)std::erase_if(m.surfaceBubbles,[&](const auto& p){return p.age+dt>=SurfaceLifetime(s,p);});
     // Bounded tangential relaxation distributes foam without vertical stacking.
     // Four small iterations, at most 64*63/2 pairs each; no per-pixel neighbours.
+    const float relaxWeight=.5f*std::min(dt*30.f,1.f);
     if(dt>0)for(int iteration=0;iteration<4;iteration++){
         for(size_t a=0;a<m.surfaceBubbles.size();a++)for(size_t b=a+1;b<m.surfaceBubbles.size();b++){
             auto& x=m.surfaceBubbles[a];auto& y=m.surfaceBubbles[b];
@@ -483,16 +522,16 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
             if(length<.00001f){
                 float angle=float(a*37+b*17)*2.399963f;Vec seed{std::cos(angle),std::sin(angle),.37f};
                 d=Normalize(seed-normal*Dot(seed,normal));
-                if(Length(d)<.1f)d=Normalize(Vec{normal.z,0,-normal.x});
+                if(Length(d)<.1f){Vec axis=std::abs(normal.x)<.8f?Vec{1,0,0}:Vec{0,1,0};d=Normalize(axis-normal*Dot(axis,normal));}
             }else d=d*(1/length);
-            Vec correction=d*((target-length)*.5f*std::min(dt*30.f,1.f));
+            Vec correction=d*((target-length)*relaxWeight);
             x.position=x.position-correction;y.position=y.position+correction;
         }
     }
     int surfaceRingHint=1,clearanceRingHint=1;
     auto attachToSurface=[&](Vec q,float radius){
         for(int i=0;i<12;i++){
-            float gap=height-Dot(q,normal)+Wave(q,m.time*s.waveTimeScale,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c)+MeniscusHeightHinted(c,q,surfaceRingHint);
+            float gap=height-Dot(q,normal)+Wave(q,waveClock,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c)+MeniscusHeightHinted(c,q,surfaceRingHint);
             Vec next=q+normal*(gap-radius*.65f);
             // An exact fixed point cannot change in the remaining iterations.
             // Final attachment is refined independently of the flat rim search.
@@ -548,7 +587,7 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
         if(Length(outward)<.001f){
             float angle=float(index)*2.399963f;Vec seed{std::cos(angle),std::sin(angle),.37f};
             outward=seed-normal*Dot(seed,normal);
-            if(Length(outward)<.1f)outward={normal.z,0,-normal.x};
+            if(Length(outward)<.1f){Vec axis=std::abs(normal.x)<.8f?Vec{1,0,0}:Vec{0,1,0};outward=axis-normal*Dot(axis,normal);}
         }
         outward=Normalize(outward);
         // The target is just inside the actual tilted liquid/cavity intersection.
@@ -588,10 +627,10 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
                 }
             }
             if(clearance(safe,extent)<0){++m.foamFitRejected;p.age=SurfaceLifetime(s,p);continue;}
-            float lo=0,hi=1;Vec fitted=safe;
+            float fitLo=0,fitHi=1;Vec fitted=safe;
             for(int step=0;step<10;++step){
-                float t=(lo+hi)*.5f;Vec q=attachToSurface(safe+(candidate-safe)*t,p.radius);
-                if(clearance(q,extent)>=0){lo=t;fitted=q;}else hi=t;
+                float t=(fitLo+fitHi)*.5f;Vec q=attachToSurface(safe+(candidate-safe)*t,p.radius);
+                if(clearance(q,extent)>=0){fitLo=t;fitted=q;}else fitHi=t;
             }
             attached=fitted;
         }
@@ -601,7 +640,10 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
     std::erase_if(m.surfaceBubbles,[&](const auto& p){return p.age>=SurfaceLifetime(s,p);});
     }
     timer.End(4);
-    if(!detail||(!s.shotBubbles&&s.intensity<=0)||s.fill<=0){m.carbCleared+=static_cast<unsigned>(m.bubbles.size());m.bubbles.clear();m.credit=0;m.bubbleSourceValid.fill(false);}else {
+    if(!detail||(!s.shotBubbles&&s.intensity<=0)||s.fill<=0||s.samples.empty()){m.carbCleared+=static_cast<unsigned>(m.bubbles.size());m.bubbles.clear();m.credit=0;m.bubbleSourceValid.fill(false);}else {
+        const int carbSteps=dt>0?std::max(1,int(std::ceil(dt*120))):1;
+        const float carbH=dt/carbSteps;
+        const float carbBlend=dt>0?(1-std::exp(-carbH/.012f)):0.f;
         for(auto& p:m.bubbles){
             const Vec previousPosition=p.position;
             // One size/viscosity response, not a separate slow-bubble setting.
@@ -610,11 +652,10 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
             const float baseRise=s.rise>0?s.rise:1.f;
             float rise=s.viscosity>0?baseRise*std::clamp(relativeRadius*relativeRadius,.1f,4.f)*visc.rise:s.rise*p.speed;
             if(dt>0){if(s.shakingBubbles>0&&m.flowEnergy>.001f){
-                int steps=std::max(1,int(std::ceil(dt*120)));float h=dt/steps;
-                for(int step=0;step<steps;step++){
+                for(int step=0;step<carbSteps;step++){
                     Vec current=bubbleFlow.Current(p.position);
-                    p.velocity=p.velocity+(current-p.velocity)*(1-std::exp(-h/.012f));
-                    p.position=p.position+(up*rise+p.velocity)*h;
+                    p.velocity=p.velocity+(current-p.velocity)*carbBlend;
+                    p.position=p.position+(up*rise+p.velocity)*carbH;
                     float maximumRadius=s.shotBubbles?std::min(s.radiusMax,p.baseRadius*1.15f):std::max(p.baseRadius,s.radiusMax);
                     float extent=maximumRadius*BubbleStretchLimit(maximumRadius);
                     float low=c.rings[0].x+extent+.001f,high=c.rings[c.ringCount-1].x-extent-.001f;
@@ -641,8 +682,8 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
             p.age+=dt;
             float grown=std::min(s.radiusMax,p.baseRadius*(1+.15f*std::min(p.age/3,1.f)));
             float birth=std::clamp(p.age/.2f,0.f,1.f);
-            float surface=height-Dot(p.position,normal)+Wave(p.position,m.time*s.waveTimeScale,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
-            if(surface<=.65f*p.radius && RetainSurfaceBubble(s,m,p.position,p.radius)){++m.carbTransfer;p.age=21;p.radius=0;continue;}
+            float surface=height-Dot(p.position,normal)+Wave(p.position,waveClock,primaryWave,secondaryWave,s.waveFrequency,mediumWave,c);
+            if(surface<=.65f*p.radius && RetainSurfaceBubble(s,m,p.position,p.radius)){++m.carbTransfer;p.age=std::numeric_limits<float>::infinity();p.radius=0;continue;}
             // Shrink near the free surface instead of abruptly removing a full ring.
             float shapeBound=s.shakingBubbles>0&&m.flowEnergy>.001f?BubbleStretchLimit(grown):1.f;
             float pop=s.fill>=1?1.f:std::clamp(surface/std::max(grown*shapeBound,.001f),0.f,1.f);
@@ -708,12 +749,12 @@ Constants Simulate(const Settings& s,Motion& m,Vec acceleration,Vec up,float dt,
     timer.End(5);
     // Independent caps: 64 agitation + 64 foam + 128 carbonation = 256
     // Screen/distance submission budgets remain independently applied per category.
-    c.shakingCount=int(m.shaking.size());c.surfaceCount=int(m.surfaceBubbles.size());c.carbonationCount=int(m.bubbles.size());
     c.bubbleCount=0;
-    for(const auto& p:m.shaking){int k=c.bubbleCount++;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.radius};c.bubbleShape[k]={p.shapeAxis.x,p.shapeAxis.y,p.shapeAxis.z,p.stretch};}
+    c.shakingCount=0;c.surfaceCount=0;c.carbonationCount=0;
+    for(const auto& p:m.shaking){if(c.bubbleCount>=256)break;int k=c.bubbleCount++;++c.shakingCount;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.radius};c.bubbleShape[k]={p.shapeAxis.x,p.shapeAxis.y,p.shapeAxis.z,p.stretch};}
     int surfaceIndex=0;
-    for(const auto& p:m.surfaceBubbles){if(surfaceIndex<64){auto& packed=c.surfacePop[surfaceIndex/4];float phase=std::clamp((p.age-(SurfaceLifetime(s,p)-.12f))/.12f,0.f,1.f);switch(surfaceIndex%4){case 0:packed.x=phase;break;case 1:packed.y=phase;break;case 2:packed.z=phase;break;case 3:packed.w=phase;break;}}++surfaceIndex;int k=c.bubbleCount++;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.visibleRadius};c.bubbleShape[k]={normal.x,normal.y,normal.z,-.65f};}
-    for(const auto& p:m.bubbles){int k=c.bubbleCount++;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.radius};if(s.shakingBubbles>0&&m.flowEnergy>.001f)c.bubbleShape[k]={p.shapeAxis.x,p.shapeAxis.y,p.shapeAxis.z,p.stretch};}
+    for(const auto& p:m.surfaceBubbles){if(c.bubbleCount>=256)break;if(surfaceIndex<64){auto& packed=c.surfacePop[surfaceIndex/4];float phase=std::clamp((p.age-(SurfaceLifetime(s,p)-.12f))/.12f,0.f,1.f);switch(surfaceIndex%4){case 0:packed.x=phase;break;case 1:packed.y=phase;break;case 2:packed.z=phase;break;case 3:packed.w=phase;break;}}++surfaceIndex;int k=c.bubbleCount++;++c.surfaceCount;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.visibleRadius};c.bubbleShape[k]={normal.x,normal.y,normal.z,-.65f};}
+    for(const auto& p:m.bubbles){if(c.bubbleCount>=256)break;int k=c.bubbleCount++;++c.carbonationCount;c.bubbles[k]={p.position.x,p.position.y,p.position.z,p.radius};if(s.shakingBubbles>0&&m.flowEnergy>.001f)c.bubbleShape[k]={p.shapeAxis.x,p.shapeAxis.y,p.shapeAxis.z,p.stretch};}
     if(c.gradientInfo.x>=2){
         float bottom=1e30f,radial=std::hypot(c.plane.x,c.plane.y);
         for(int i=0;i<c.ringCount;i++)bottom=std::min(bottom,c.plane.z*c.rings[i].x-radial*c.rings[i].y);

@@ -18,6 +18,8 @@ namespace FillHeightTuning {
   if(points==0)return original; // Exact restoration, never accumulate rounding/drift.
   double fraction=std::clamp(designedHeight+points/100.0,.01,.99);
   double h=c.rings[0].x+fraction*(c.rings[c.ringCount-1].x-c.rings[0].x);
-  return float(std::clamp(Volume(c,h)/Volume(c,c.rings[c.ringCount-1].x),.000001,.999999));
+  double total=Volume(c,c.rings[c.ringCount-1].x);
+  if(!(total>0))return original;
+  return float(std::clamp(Volume(c,h)/total,.000001,.999999));
  }
 }

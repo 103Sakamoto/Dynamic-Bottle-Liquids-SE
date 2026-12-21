@@ -353,8 +353,11 @@ public:
 
         if(!canDefer){
             entry.immediate=std::make_unique<TmdImmediateReflection>();
+            // The immediate replay path executes OMSetDepthStencilState on the live
+            // context (where Bottled Shaders flips conventional state), so keep the
+            // normalized depthState rather than the deferred reverse-Z replayDepth.
             if(!entry.immediate->Capture(immediate,immediate1.Get(),device.Get(),targets.values[0],depth.Get(),
-                                         replayDepth.Get(),replayBlend.Get(),
+                                         depthState.Get(),replayBlend.Get(),
                                          entry.copies.data(),entry.lighting,needsUnshadowedReflection?fullyLitMask.Get():nullptr,
                                          draw,count,start,base))return passThrough();
             entry.vertexSetter=vertexSetter;

@@ -22,7 +22,15 @@ void write(const std::filesystem::path& path, std::string_view json)
 
 int main() try
 {
-    const std::filesystem::path base = "profile-fixture/profiles.json";
+    const std::filesystem::path fixtureRoot = "profile-fixture";
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+    } cleanup{fixtureRoot};
+    std::error_code ec;
+    std::filesystem::remove_all(fixtureRoot, ec);
+
+    const std::filesystem::path base = fixtureRoot / "profiles.json";
     const auto layers = base.parent_path() / "profiles.d";
     std::filesystem::create_directories(layers);
     write(base, R"([{"name":"DBL_SSE_wine","fill":0.62,"color":[0.2,0.3,0.4]}])");
@@ -52,6 +60,14 @@ int main() try
             "Mesh tag lookup lost case-sensitive matching");
 
     write(layers / "30-wine.json", R"([{"name":"DBL_SSE_wine","fill":null}])");
+    write(layers / "99-malformed.json", R"([{"name":"DBL_SSE_wine", broken json)");
+    const auto isolated = dblconfig::ReadProfiles(base, true);
+    require(isolated.values.size() == 2 && isolated.warnings.size() == 2 &&
+            isolated.values.at(0).at("glass_opacity") == 0.3 &&
+            isolated.values.at(0).at("fill") == 0.62,
+            "Isolated profiles.d mode did not skip bad layers while keeping valid layers");
+    std::filesystem::remove(layers / "99-malformed.json", ec);
+
     try {
         dblconfig::ReadProfiles(base);
     } catch (const std::exception& error) {

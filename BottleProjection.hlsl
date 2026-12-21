@@ -66,6 +66,7 @@ struct ProjectionVertex {
     nointerpolation float4 inverse3 : TEXCOORD3;
     nointerpolation float4 light : TEXCOORD4;
     nointerpolation float4 colorAndChannel : TEXCOORD5;
+    nointerpolation float reverseDepth : TEXCOORD6;
 };
 
 void considerLight(float4 nativePosition,float3 color,int channel,bool local,
@@ -151,6 +152,7 @@ ProjectionVertex VS(uint vertex:SV_VertexID) {
     float4x4 inverse=transpose(float4x4(inv0,-cofactors(a,c,d),cofactors(a,b,d),-cofactors(a,b,c)))/det;
     output.inverse0=inverse[0];output.inverse1=inverse[1];
     output.inverse2=inverse[2];output.inverse3=inverse[3];
+    output.reverseDepth=(c.w*dot(d.xyz,d.xyz)>d.w*dot(c.xyz,c.xyz))?1.f:0.f;
 
     // Bound the caster and its short projection cone in screen space.
     float3 center=float3(0,0,Body.w);
@@ -274,8 +276,12 @@ float4 TilePS(float4 p:SV_Position):SV_Target {
 Texture2D<float4> CausticTile : register(t4);
 float lensFocus(float3 position,float3 light){
         float3 lensCenter=float3(0,0,Shape.z);
-        float3 axis=normalize(lensCenter-light);
-        float3 tangent=normalize(cross(abs(axis.z)>.95?float3(0,1,0):float3(0,0,1),axis));
+        float3 lensDelta=lensCenter-light;
+        float lensDist2=dot(lensDelta,lensDelta);
+        float3 axis=lensDist2>1e-12?lensDelta*rsqrt(lensDist2):float3(0,0,1);
+        float3 tangentRaw=cross(abs(axis.z)>.95?float3(0,1,0):float3(0,0,1),axis);
+        float tangentLen2=dot(tangentRaw,tangentRaw);
+        float3 tangent=tangentLen2>1e-12?tangentRaw*rsqrt(tangentLen2):float3(1,0,0);
         float3 bitangent=cross(axis,tangent);
         float3 offset=position-lensCenter;
         float2 footprint=float2(dot(offset,tangent),dot(offset,bitangent))/max(Body.x,.01);
@@ -289,16 +295,20 @@ float lensFocus(float3 position,float3 light){
 float4 CausticTilePS(float4 p:SV_Position):SV_Target {
     float2 uv=p.xy*2/TileSize.xy;
     float4 paths=OpticalTile.SampleLevel(TileFilter,uv,1);
-    if(paths.w<=0)return 0;
-    paths.xyz/=paths.w;
+    float coverage=paths.w;
+    float safeCoverage=max(coverage,1e-6);
+    float3 meanPaths=paths.xyz/safeCoverage;
     float2 q=TileRect.xy+uv/TileRect.zw;
     float square=dot(q,q);
     float3 dir=(2*q.x*TileX.xyz+2*q.y*TileY.xyz+(1-square)*TileZ.xyz)/(1+square);
-    // Focus on a plane just behind the lens. Distance falloff and receiver
-    // visibility remain live so foregrounds and moving surfaces are respected.
-    float3 focusPoint=TileLight.xyz+dir*(paths.z+Body.x);
-    float wet=saturate(paths.y/max(.01,Body.x*.28));
-    return float4(paths.w*wet*lensFocus(focusPoint,TileLight.xyz)*exp(-.62*(paths.x*Controls.x+paths.y*Absorption.rgb)),0);
+    // Evaluate lensFocus uniformly across the 2x2 quad before gating on coverage
+    // so fwidth() never reads stale helper-lane values at silhouette edges.
+    float exitDist=coverage>0?meanPaths.z:length(float3(0,0,Body.w)-TileLight.xyz);
+    float3 focusPoint=TileLight.xyz+dir*(exitDist+Body.x);
+    float focus=lensFocus(focusPoint,TileLight.xyz);
+    if(coverage<=0)return 0;
+    float wet=saturate(meanPaths.y/max(.01,Body.x*.28));
+    return float4(coverage*wet*focus*exp(-.62*(meanPaths.x*Controls.x+meanPaths.y*Absorption.rgb)),0);
 }
 
 struct ProjectionColor {
@@ -372,11 +382,12 @@ ProjectionColor PS(ProjectionVertex input) {
     float4 clip=float4(ndc,(depth-Screen.z)/(Screen.w-Screen.z),1);
     float4 p=float4(dot(input.inverse0,clip),dot(input.inverse1,clip),dot(input.inverse2,clip),dot(input.inverse3,clip));
     float3 receiver=toLocal(p.xyz/max(p.w,1e-8));
+    bool sky=input.reverseDepth>.5?(depth<=Screen.z):(depth>=Screen.w);
 #ifdef PROJECTION_MASK
-    if(depth>=Screen.w){MASK_REJECT(1);}
+    if(sky){MASK_REJECT(1);}
     if(p.w<=0){MASK_REJECT(3);}
 #else
-    if(depth>=Screen.w||abs(CurrentDepth.Load(int3(pixel,0))-depth)>2e-6||p.w<=0)discard;
+    if(sky||abs(CurrentDepth.Load(int3(pixel,0))-depth)>2e-6||p.w<=0)discard;
 #endif
 #ifndef PROJECTION_MASK
     float3 normal=cross(ddx(receiver),ddy(receiver));
@@ -396,7 +407,7 @@ ProjectionColor PS(ProjectionVertex input) {
 #else
     if(distanceFromLight<=0||distanceFromLight>=input.light.w)discard;
 #endif
-    float3 direction=ray/distanceFromLight;
+    float3 direction=ray/max(distanceFromLight,1e-8);
 #ifndef PROJECTION_MASK
     float cosine=saturate(dot(normal,-direction));
     if(cosine<=0)discard;

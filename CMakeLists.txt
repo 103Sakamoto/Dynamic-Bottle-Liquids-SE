@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(DynamicBottleLiquidsSE VERSION 1.2.1 LANGUAGES CXX)
+project(DynamicBottleLiquidsSE VERSION 1.3.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
@@ -20,6 +20,13 @@ target_compile_definitions(DynamicBottleLiquidsSE PRIVATE
     DBL_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_precompile_headers(DynamicBottleLiquidsSE PRIVATE <SKSE/Impl/PCH.h>)
 target_link_libraries(DynamicBottleLiquidsSE PRIVATE CommonLibSSE::CommonLibSSE nlohmann_json::nlohmann_json minhook::minhook d3d11 d3dcompiler)
+if(MSVC)
+    target_compile_options(DynamicBottleLiquidsSE PRIVATE
+        /W4 /permissive- /utf-8 /external:anglebrackets /external:W0 /wd4324 /wd4459
+        $<$<CONFIG:Release>:/Zi /GL>)
+    target_link_options(DynamicBottleLiquidsSE PRIVATE
+        $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF /LTCG /PDBALTPATH:%_PDB%>)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

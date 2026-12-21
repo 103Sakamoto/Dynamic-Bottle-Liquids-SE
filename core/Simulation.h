@@ -104,11 +104,11 @@ inline float ShakingLifetime(float phase){return 8.f+4.f*phase/6.2831853f;}
 struct ShakingParticle {Vec position,velocity;float radius{},baseRadius{},age{},phase{};Vec shapeAxis{0,0,1};float stretch=1,stretchVelocity{};};
 struct SurfaceBubble {Vec position;float radius{},age{},visibleRadius{},lifetime{};};
 struct Motion {
-    Vec liquidUp{0,0,1};bool liquidUpValid=false;float rimHeight=0,solvedRim=-1;
+    Vec liquidUp{0,0,1};bool liquidUpValid=false;float rimHeight=0,solvedRim=-1,solvedRimWidth=-1,solvedMeniscusScale=-1;
     BubbleLimits bubbleLimits;
     unsigned pendingShots=0;
-    double last{};
-    float time{},activity{},credit{},foamActivity{},waveEnergy{},rippleEnergy{},surfaceNoise{},mediumEnergy{};
+    double last{},time{};
+    float activity{},credit{},foamActivity{},waveEnergy{},rippleEnergy{},surfaceNoise{},mediumEnergy{};
     float secondaryEnergy{},surfaceAge=1,sectionFill=-1;
     SurfaceSection section{};Vec sectionNormal{};
     float modePhase[3]{0,0,1.1f},modeRate[3]{1,1,1},modeDecay[3]{1,1,1};

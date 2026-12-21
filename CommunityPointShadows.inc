@@ -20,8 +20,8 @@ struct CommunityPointShadows {
     static const RE::BSGraphics::DepthStencilData* DepthStencil() {
         const auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
         if (!renderer) return nullptr;
-        // The SDK's renderer declaration predates the Steam 1.6.1170 depth-stencil layout.
-        constexpr auto offset = 0x2018;
+        // Skyrim 1.6.1130+ added two RenderTargetData entries (+0x60) before depthStencils.
+        const std::size_t offset = REL::Module::get().version() >= REL::Version{1, 6, 1130, 0} ? 0x2018u : 0x1FB8u;
         const auto* table = reinterpret_cast<const RE::BSGraphics::DepthStencilData*>(
             reinterpret_cast<const std::byte*>(renderer) + offset);
         return &table[RE::RENDER_TARGET_DEPTHSTENCIL::kSHADOWMAPS];
@@ -63,8 +63,6 @@ struct CommunityPointShadows {
         const auto* scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
         if (!scene) return;
         const auto& sceneData = scene->GetRuntimeData();
-        const auto& selected = sceneData.shadowCasterLights;
-        if (selected.empty()) return;
         const auto* stencil = DepthStencil();
         if (!stencil || !stencil->texture || !stencil->depthSRV) return;
         auto* depth = reinterpret_cast<ID3D11ShaderResourceView*>(stencil->depthSRV);
@@ -79,53 +77,58 @@ struct CommunityPointShadows {
         std::array<Projection, channels> data{};
         std::array<unsigned, channels> channelClaims{};
         std::array<unsigned, slices> sliceClaims{};
-        // The owning array is live; the accumulator can retain stale pointers. Check
-        // membership in the accumulator without dereferencing any of its pointers.
-        for (const auto& entry : sceneData.unk148) {
-            const auto* light = entry.get();
-            if (!light || !light->light || std::find(selected.begin(), selected.end(), light) == selected.end()) continue;
-            const auto kind = *reinterpret_cast<const std::uintptr_t*>(light);
-            if (kind != parabolic && kind != frustum) continue;
-            const auto& shadow = *static_cast<const RE::BSShadowLight*>(light);
-            // maskIndex and shadowMapCount in the native layout.
-            const UINT channel = shadow.unk520;
-            const UINT mapCount = shadow.unk140;
-            if (channel >= channels || (mapCount != 1 && mapCount != 2)) continue;
-            const auto* descriptor = Descriptor(shadow);
-            if (!descriptor) continue;
-            uint32_t target{}, slice{};
-            std::memcpy(&target, descriptor + 0x54, sizeof(target));
-            std::memcpy(&slice, descriptor + 0x58, sizeof(slice));
-            if (target != RE::RENDER_TARGET_DEPTHSTENCIL::kSHADOWMAPS ||
-                slice >= slices || slice >= view.Texture2DArray.ArraySize) continue;
-            ++channelClaims[channel];
-            ++sliceClaims[slice];
+        {
+            RE::BSSpinLockGuard lock(sceneData.unk1A8);
+            const auto& selected = sceneData.shadowCasterLights;
+            if (selected.empty()) return;
+            // The owning array is live; the accumulator can retain stale pointers. Check
+            // membership in the accumulator without dereferencing any of its pointers.
+            for (const auto& entry : sceneData.unk148) {
+                const auto* light = entry.get();
+                if (!light || !light->light || std::find(selected.begin(), selected.end(), light) == selected.end()) continue;
+                const auto kind = *reinterpret_cast<const std::uintptr_t*>(light);
+                if (kind != parabolic && kind != frustum) continue;
+                const auto& shadow = *static_cast<const RE::BSShadowLight*>(light);
+                // maskIndex and shadowMapCount in the native layout.
+                const UINT channel = shadow.unk520;
+                const UINT mapCount = shadow.unk140;
+                if (channel >= channels || (mapCount != 1 && mapCount != 2)) continue;
+                const auto* descriptor = Descriptor(shadow);
+                if (!descriptor) continue;
+                uint32_t target{}, slice{};
+                std::memcpy(&target, descriptor + 0x54, sizeof(target));
+                std::memcpy(&slice, descriptor + 0x58, sizeof(slice));
+                if (target != RE::RENDER_TARGET_DEPTHSTENCIL::kSHADOWMAPS ||
+                    slice >= slices || slice >= view.Texture2DArray.ArraySize) continue;
+                ++channelClaims[channel];
+                ++sliceClaims[slice];
 
-            const auto& position = light->light->world.translate;
-            const auto radius = light->light->GetLightRuntimeData().radius.x;
-            const auto bias = shadow.shadowBiasScale;
-            if (!std::isfinite(radius) || radius <= 0 || !std::isfinite(bias) || bias < 0 ||
-                !std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) continue;
-            float falloff = 2.f;
-            if (kind == frustum) {
-                // BSShadowFrustumLight::falloff on the SE/AE layout.
-                std::memcpy(&falloff, reinterpret_cast<const std::byte*>(&shadow) + 0x568, sizeof(falloff));
-                if (!std::isfinite(falloff) || falloff <= 0) falloff = 2.f;
-            }
+                const auto& position = light->light->world.translate;
+                const auto radius = light->light->GetLightRuntimeData().radius.x;
+                const auto bias = shadow.shadowBiasScale;
+                if (!std::isfinite(radius) || radius <= 0 || !std::isfinite(bias) || bias < 0 ||
+                    !std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) continue;
+                float falloff = 2.f;
+                if (kind == frustum) {
+                    // BSShadowFrustumLight::falloff on the SE/AE layout.
+                    std::memcpy(&falloff, reinterpret_cast<const std::byte*>(&shadow) + 0x568, sizeof(falloff));
+                    if (!std::isfinite(falloff) || falloff <= 0) falloff = 2.f;
+                }
 
-            Projection projection{};
-            std::memcpy(projection.transform.data(), descriptor, sizeof(projection.transform));
-            // Rebase the same world-to-light matrix around the light for distant cells.
-            for (unsigned column = 0; column < 4; ++column) {
-                projection.transform[12 + column] = float(
-                    double(position.x) * projection.transform[column] +
-                    double(position.y) * projection.transform[4 + column] +
-                    double(position.z) * projection.transform[8 + column] + projection.transform[12 + column]);
+                Projection projection{};
+                std::memcpy(projection.transform.data(), descriptor, sizeof(projection.transform));
+                // Rebase the same world-to-light matrix around the light for distant cells.
+                for (unsigned column = 0; column < 4; ++column) {
+                    projection.transform[12 + column] = float(
+                        double(position.x) * projection.transform[column] +
+                        double(position.y) * projection.transform[4 + column] +
+                        double(position.z) * projection.transform[8 + column] + projection.transform[12 + column]);
+                }
+                if (!std::all_of(projection.transform.begin(), projection.transform.end(), [](float v) { return std::isfinite(v); })) continue;
+                projection.parameters = { kind == parabolic ? float(mapCount) : 0.f, radius, .00025f * bias, float(slice) };
+                projection.originAndFalloff = { position.x, position.y, position.z, falloff };
+                data[channel] = projection;
             }
-            if (!std::all_of(projection.transform.begin(), projection.transform.end(), [](float v) { return std::isfinite(v); })) continue;
-            projection.parameters = { kind == parabolic ? float(mapCount) : 0.f, radius, .00025f * bias, float(slice) };
-            projection.originAndFalloff = { position.x, position.y, position.z, falloff };
-            data[channel] = projection;
         }
         bool any = false;
         for (unsigned channel = 0; channel < channels; ++channel) {

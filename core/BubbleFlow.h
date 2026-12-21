@@ -49,7 +49,7 @@ inline float BubbleExtent(float radius,float stretch){
       return stretch>.001f?radius*std::max(stretch,1/std::sqrt(stretch)):radius;
 }
 inline float BubbleStretchLimit(float radius){return 1+.65f*std::clamp(radius/.3f,0.f,1.f);}
-template<class ParticleType> inline void DeformBubble(ParticleType& p,const BubbleFlow& flow,float phase,float time,float dt){
+template<class ParticleType> inline void DeformBubble(ParticleType& p,const BubbleFlow& flow,float phase,double time,float dt){
     float size=std::clamp(p.baseRadius/.3f,0.f,1.f),limit=BubbleStretchLimit(p.baseRadius);
     Vec direction=Normalize(p.velocity);if(Length(direction)<.1f)direction=flow.up;
     // A directional velocity gradient supplies local strain, rather than adding
@@ -58,7 +58,8 @@ template<class ParticleType> inline void DeformBubble(ParticleType& p,const Bubb
     Vec wanted=Normalize(direction+shear*(1/std::max(flow.span*.15f,.01f)));
     if(Dot(wanted,p.shapeAxis)<0)wanted=wanted*(-1);
     p.shapeAxis=Normalize(p.shapeAxis+(wanted-p.shapeAxis)*(1-std::exp(-dt/.06f)));
-    float target=1+size*flow.energy*(.16f+.44f*std::sin(time*(9+5*(1-size))+phase));
+    const double wrappedPhase=std::remainder(time*double(9+5*(1-size))+double(phase),6.283185307179586);
+    float target=1+size*flow.energy*(.16f+.44f*std::sin(float(wrappedPhase)));
     target=std::clamp(target,1/limit,limit);
     float frequency=18+8*(1-size);
     int steps=std::max(1,int(std::ceil(dt*120)));float h=dt/steps;

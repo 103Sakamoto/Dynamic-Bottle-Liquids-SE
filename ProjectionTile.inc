@@ -82,8 +82,8 @@ Tile* SelectTile(ID3D11DeviceContext* ctx,const RE::BSGeometry* owner,uint64_t f
     // Store path lengths, so changes in tint or extinction only affect the receiver.
     // Sub-texel ripples in a resting simulation do not warrant a tile rebuild.
     const float axialStep=std::max(.0001f,radius*.0005f);
-    profile.plane.w=std::round(profile.plane.w/axialStep)*axialStep;
-    for(float* n:{&profile.plane.x,&profile.plane.y,&profile.plane.z})*n=std::round(*n*2048.f)/2048.f;
+    profile.plane.w=std::round(profile.plane.w/axialStep)*axialStep+0.f;
+    for(float* n:{&profile.plane.x,&profile.plane.y,&profile.plane.z})*n=std::round(*n*2048.f)/2048.f+0.f;
     const bool valid=t.owner==owner&&t.target.srv&&memcmp(&v,&t.view,sizeof(v))==0&&
                      memcmp(&profile,&t.profile,sizeof(profile))==0;
     if(!valid){

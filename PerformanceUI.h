@@ -2,6 +2,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include "core/SimulationTimings.h"
+#include <atomic>
 #include <chrono>
 namespace dblui {
 enum class GPUStage {
@@ -12,12 +13,12 @@ inline constexpr unsigned gpuStages=static_cast<unsigned>(GPUStage::Count);
 enum class CPUStage {Hooks,Bottles,Compose,Housekeeping};
 // Render-thread clock accumulation: every scope is measured, conversion occurs
 // once per frame. The monitor already owns all counters on this same thread.
-struct CPUClockState {bool enabled=false;unsigned epoch=0;long long ticks[4]{};};
+struct CPUClockState {std::atomic<bool> enabled{false};std::atomic<unsigned> epoch{0};long long ticks[4]{};};
 extern CPUClockState cpuClock;
 struct CPUCost {
  CPUStage stage;bool enabled;unsigned epoch;LARGE_INTEGER start{};
- explicit CPUCost(CPUStage s):stage(s),enabled(cpuClock.enabled),epoch(cpuClock.epoch){if(enabled)QueryPerformanceCounter(&start);}
- ~CPUCost(){if(enabled){LARGE_INTEGER end;QueryPerformanceCounter(&end);if(cpuClock.enabled&&epoch==cpuClock.epoch)cpuClock.ticks[unsigned(stage)]+=end.QuadPart-start.QuadPart;}}
+ explicit CPUCost(CPUStage s):stage(s),enabled(cpuClock.enabled.load(std::memory_order_relaxed)),epoch(cpuClock.epoch.load(std::memory_order_relaxed)){if(enabled)QueryPerformanceCounter(&start);}
+ ~CPUCost(){if(enabled){LARGE_INTEGER end;QueryPerformanceCounter(&end);if(cpuClock.enabled.load(std::memory_order_relaxed)&&epoch==cpuClock.epoch.load(std::memory_order_relaxed))cpuClock.ticks[unsigned(stage)]+=end.QuadPart-start.QuadPart;}}
 };
 bool Enabled();
 bool Extensive();
@@ -29,7 +30,7 @@ struct GPUCost {ID3D11DeviceContext* context;int token;GPUCost(ID3D11DeviceConte
 enum class TileEvent { Hit, OpticalBuild, FocusBuild, Fallback, Count };
 enum class ReceiverStage {MaskValidation,LightMatching};
 struct ReceiverTimingState {
- bool sampled=false;
+ std::atomic<bool> sampled{false};
  unsigned long long frames{},calls[2]{};
  long long ticks[2]{};
 };
@@ -39,11 +40,11 @@ struct ReceiverTimer {
  bool sampled;
  unsigned epoch;
  LARGE_INTEGER start{};
- explicit ReceiverTimer(ReceiverStage stage):stage(stage),sampled(receiverTiming.sampled),epoch(cpuClock.epoch){
+ explicit ReceiverTimer(ReceiverStage stage):stage(stage),sampled(receiverTiming.sampled.load(std::memory_order_relaxed)),epoch(cpuClock.epoch.load(std::memory_order_relaxed)){
      if(sampled)QueryPerformanceCounter(&start);
  }
  ~ReceiverTimer(){
-     if(!sampled||epoch!=cpuClock.epoch)return;
+     if(!sampled||epoch!=cpuClock.epoch.load(std::memory_order_relaxed))return;
      LARGE_INTEGER end{};
      QueryPerformanceCounter(&end);
      receiverTiming.ticks[unsigned(stage)]+=end.QuadPart-start.QuadPart;

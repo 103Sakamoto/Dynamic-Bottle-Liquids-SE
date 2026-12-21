@@ -15,6 +15,57 @@ struct ProjectionLightFrame {
 };
 thread_local ProjectionLightFrame projectionLightFrame;
 
+// Snapshot live point lights from ShadowSceneNode's owning NiPointer<BSLight>
+// arrays once per frame so BSRenderPass::sceneLights entries can be validated
+// by pointer identity without dereferencing stale or pooled BSLight* pointers.
+struct LivePointLightCache {
+    const RE::ShadowSceneNode* scene{};
+    uint64_t observed=~0ull;
+    std::vector<LivePointLightEntry> lights;
+
+    void Reset(){
+        scene=nullptr;
+        observed=~0ull;
+        lights.clear();
+    }
+
+    std::span<const LivePointLightEntry> Snapshot(uint64_t currentFrame){
+        static const auto& state=RE::BSShaderManager::State::GetSingleton();
+        const auto* currentScene=state.shadowSceneNode[0];
+        if(!currentScene||state.sceneGraph!=0){
+            scene=nullptr;
+            observed=currentFrame;
+            lights.clear();
+            return {};
+        }
+        if(observed==currentFrame&&scene==currentScene)return lights;
+        scene=currentScene;
+        observed=currentFrame;
+        lights.clear();
+        const auto& runtime=currentScene->GetRuntimeData();
+        RE::BSSpinLockGuard lock(runtime.unk1A8);
+        auto collect=[&](const auto& entries){
+            for(const auto& entry:entries){
+                const auto* bsl=entry.get();
+                if(!bsl||!bsl->pointLight)continue;
+                const auto* ni=bsl->light.get();
+                if(!ni)continue;
+                const float radius=ni->GetLightRuntimeData().radius.x;
+                const auto& origin=ni->world.translate;
+                if(!std::isfinite(radius)||!(radius>0.f)||
+                   !std::isfinite(origin.x)||!std::isfinite(origin.y)||!std::isfinite(origin.z))continue;
+                if(FindLivePointLight(lights,bsl))continue;
+                lights.push_back({bsl,origin.x,origin.y,origin.z,radius});
+            }
+        };
+        collect(runtime.activeLights);
+        collect(runtime.unk148);
+        collect(runtime.unk160);
+        return lights;
+    }
+};
+thread_local LivePointLightCache livePointLights;
+
 bool CanCheckNativeProjectionLights(){
     static const bool available=[](){
         const auto frameworks=LoadedShaderFrameworks();
@@ -65,15 +116,27 @@ ProjectionLights WorldProjectionLights(){
     const auto hasPoint=[](const auto& lights){
         return !lights.empty()&&std::any_of(lights.begin(),lights.end(),[](const auto& light){return light&&light->pointLight;});
     };
+    const auto inOwning=[&](const RE::BSLight* candidate){
+        const auto contains=[candidate](const auto& entries){
+            return std::any_of(entries.begin(),entries.end(),[candidate](const auto& p){return p.get()==candidate;});
+        };
+        return candidate&&(contains(runtime.unk148)||contains(runtime.activeLights));
+    };
+    // shadowCasterLights holds raw non-owning pointers that can outlive removed lights.
+    // Validate membership in owning NiPointer<BSLight> arrays before dereferencing.
+    std::vector<const RE::BSLight*> liveShadowCasters;
+    for(const auto* raw:runtime.shadowCasterLights){
+        if(inOwning(raw)&&raw->pointLight)liveShadowCasters.push_back(raw);
+    }
     sample.scene=scene;
     sample.observed=frame;
     sample.shadowLightCount=0;
     sample.shadowRangesComplete=false;
     if(hasPoint(runtime.unk160))sample.lights=ProjectionLights::Unknown;
-    else if(hasPoint(runtime.unk148)||hasPoint(runtime.shadowCasterLights)){
+    else if(hasPoint(runtime.unk148)||!liveShadowCasters.empty()){
         sample.lights=ProjectionLights::Shadow;
         sample.shadowRangesComplete=CollectProjectionShadowRanges(sample,runtime.unk148)&&
-            CollectProjectionShadowRanges(sample,runtime.shadowCasterLights)&&sample.shadowLightCount>0;
+            CollectProjectionShadowRanges(sample,liveShadowCasters)&&sample.shadowLightCount>0;
     }
     else sample.lights=ProjectionLights::NoShadow;
     return sample.lights;

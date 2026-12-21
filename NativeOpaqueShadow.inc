@@ -9,6 +9,19 @@ struct NativeOpaqueShadow {
 
     Stats GetStats(uint64_t frame) const { return drawFrame==frame?stats:Stats{}; }
 
+    void Reset(){
+        drawFrame=noFrame;
+        stats={};
+        covered={};
+        for(auto& probe:probes){
+            probe.key={};
+            probe.frame=noFrame;
+            probe.samples=0;
+            probe.pending=false;
+            probe.query.Reset();
+        }
+    }
+
     bool Covers(const RE::BSGeometry* body,const RE::BSLight* light,uint64_t frame) const {
         if(drawFrame!=frame)return false;
         return std::any_of(covered.begin(),covered.begin()+stats.confirmed,[&](const auto& entry){
@@ -155,7 +168,12 @@ private:
             const auto result=ctx->GetData(probe.query.Get(),&probe.samples,sizeof(probe.samples),
                                            D3D11_ASYNC_GETDATA_DONOTFLUSH);
             if(result==S_OK)probe.pending=false;
-            else if(FAILED(result)){probe.pending=false;probe.frame=noFrame;}
+            else if(FAILED(result)||(probe.frame!=noFrame&&frame>probe.frame&&frame-probe.frame>128)){
+                probe.pending=false;
+                probe.frame=noFrame;
+                probe.samples=0;
+                if(result==S_FALSE)probe.query.Reset();
+            }
         }
     }
 

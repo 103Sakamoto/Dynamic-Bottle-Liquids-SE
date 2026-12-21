@@ -4,8 +4,14 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <initializer_list>
+#include <limits>
+#include <memory>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace ShaderCompatibility {
 namespace {
@@ -14,18 +20,108 @@ using Reflection = ID3D11ShaderReflection;
 using Buffer = ID3D11ShaderReflectionConstantBuffer;
 using Type = ID3D11ShaderReflectionType;
 
+// Resolve #include paths through std::filesystem::path so non-ANSI Windows
+// install directories never fail D3D_COMPILE_STANDARD_FILE_INCLUDE / ANSI path().string().
+class WideFileInclude final : public ID3DInclude {
+public:
+    explicit WideFileInclude(std::filesystem::path root) : rootDir(std::move(root)) {}
+
+    static bool IsValidUtf8(std::string_view text) noexcept
+    {
+        std::size_t i = 0;
+        while (i < text.size()) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            std::size_t extra = 0;
+            if (c < 0x80) { ++i; continue; }
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2) extra = 1;
+            else if ((c & 0xF0) == 0xE0) extra = 2;
+            else if ((c & 0xF8) == 0xF0 && c <= 0xF4) extra = 3;
+            else return false;
+            if (i + extra >= text.size()) return false;
+            for (std::size_t k = 1; k <= extra; ++k)
+                if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
+            i += extra + 1;
+        }
+        return true;
+    }
+
+    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE includeType, LPCSTR fileName,
+        LPCVOID parentData, LPCVOID* data, UINT* bytes) noexcept override
+    {
+        try {
+            if (!fileName || !data || !bytes)
+                return E_INVALIDARG;
+            const std::string_view rawName(fileName);
+            const auto relative = IsValidUtf8(rawName)
+                ? std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(rawName.data()), rawName.size()))
+                : std::filesystem::path(rawName);
+            std::filesystem::path candidate;
+            std::error_code ec;
+            if (includeType == D3D_INCLUDE_LOCAL && parentData) {
+                if (auto it = parents.find(parentData); it != parents.end()) {
+                    auto local = it->second / relative;
+                    if (std::filesystem::is_regular_file(local, ec))
+                        candidate = std::move(local);
+                }
+            }
+            if (candidate.empty()) {
+                auto fromRoot = rootDir / relative;
+                if (std::filesystem::is_regular_file(fromRoot, ec))
+                    candidate = std::move(fromRoot);
+                else
+                    return E_FAIL;
+            }
+            std::ifstream input(candidate, std::ios::binary | std::ios::ate);
+            if (!input)
+                return E_FAIL;
+            const auto end = input.tellg();
+            if (end < 0 || static_cast<std::uintmax_t>(end) > (std::numeric_limits<UINT>::max)())
+                return E_FAIL;
+            const auto size = static_cast<size_t>(end);
+            auto buffer = std::make_unique<char[]>(size ? size : 1);
+            if (size) {
+                input.seekg(0, std::ios::beg);
+                if (!input.read(buffer.get(), static_cast<std::streamsize>(size)))
+                    return E_FAIL;
+            }
+            const void* key = buffer.get();
+            parents.emplace(key, candidate.parent_path());
+            buffers.emplace(key, std::move(buffer));
+            *data = key;
+            *bytes = static_cast<UINT>(size);
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE Close(LPCVOID data) noexcept override
+    {
+        try {
+            parents.erase(data);
+            buffers.erase(data);
+        } catch (...) {}
+        return S_OK;
+    }
+
+private:
+    std::filesystem::path rootDir;
+    std::unordered_map<const void*, std::filesystem::path> parents;
+    std::unordered_map<const void*, std::unique_ptr<char[]>> buffers;
+};
+
 // Compile a small probe from the shader tree visible through the game's Data
 // directory, including overrides. Never replace or add to its shader cache.
 ComPtr<Reflection> Probe(const std::filesystem::path& shaders, std::string_view source)
 {
     std::error_code error;
-    const auto path = std::filesystem::absolute(shaders / "DBLCompatibility.hlsl", error);
+    const auto root = std::filesystem::absolute(shaders, error);
     if (error)
         return {};
-    const auto sourceName = path.string();
+    WideFileInclude include(root);
     ComPtr<ID3DBlob> code;
-    if (FAILED(D3DCompile(source.data(), source.size(), sourceName.c_str(), nullptr,
-            D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "ps_5_0", 0, 0, &code, nullptr)))
+    if (FAILED(D3DCompile(source.data(), source.size(), "DBLCompatibility.hlsl", nullptr,
+            &include, "main", "ps_5_0", 0, 0, &code, nullptr)))
         return {};
 
     ComPtr<Reflection> shader;
@@ -106,10 +202,9 @@ Type* StructAt(Buffer& buffer, const char* name, UINT offset, UINT size, UINT el
         desc.Elements == elements ? type : nullptr;
 }
 
-// b9 in GlassSceneColor.hlsli decodes a single D3D11.1 binding window.
-// The native buffer slot and aligned window offset can move.
+// b9 in GlassSceneColor.hlsli decodes a single 16-register D3D11.1 binding window.
+// Both the aligned window base and individual word offsets within that window are reflected dynamically.
 constexpr UINT windowBytes = 16 * 16;
-constexpr UINT exposureOffset = 10 * 16;
 
 SceneColor ProbeExposure(Reflection& shader)
 {
@@ -117,18 +212,39 @@ SceneColor ProbeExposure(Reflection& shader)
     auto slot = Binding(shader, name, D3D_SIT_CBUFFER);
     if (!slot)
         return {};
-    auto& buffer = *shader.GetConstantBufferByName(name);
-    auto offset = Offset(buffer, {"SharedData::PreExposure", 0, D3D_SVT_FLOAT});
-    if (!offset || *offset % windowBytes != exposureOffset)
+    auto* cb = shader.GetConstantBufferByName(name);
+    if (!cb)
         return {};
-    const UINT base = *offset - exposureOffset;
-    if (!FieldsMatch(buffer, base, {
-            {"SharedData::MipBias", 4 * 16 + 12, D3D_SVT_FLOAT},
-            {"SharedData::TonemapOwner", 5 * 16 + 12, D3D_SVT_UINT},
-            {"SharedData::RcpPreExposure", exposureOffset + 4, D3D_SVT_FLOAT},
-        }))
+    auto& buffer = *cb;
+    const auto ownerOff = Offset(buffer, {"SharedData::TonemapOwner", 0, D3D_SVT_UINT});
+    const auto expOff = Offset(buffer, {"SharedData::PreExposure", 0, D3D_SVT_FLOAT});
+    const auto rcpOff = Offset(buffer, {"SharedData::RcpPreExposure", 0, D3D_SVT_FLOAT});
+    if (!ownerOff || !expOff || !rcpOff || (*ownerOff % 4) || (*expOff % 4) || (*rcpOff % 4))
         return {};
-    return {"pre-exposed scene color", *slot, base / 16, exposureOffset / 16 + 1, 128};
+    const auto mipOff = Offset(buffer, {"SharedData::MipBias", 0, D3D_SVT_FLOAT});
+    UINT minByte = (std::min)({*ownerOff, *expOff, *rcpOff});
+    const UINT maxCoreByte = (std::max)({*ownerOff, *expOff, *rcpOff});
+    if (mipOff && (*mipOff % 4 == 0)) {
+        const UINT withMipBase = ((std::min)(minByte, *mipOff) / windowBytes) * windowBytes;
+        if ((std::max)(maxCoreByte, *mipOff) - withMipBase < windowBytes)
+            minByte = (std::min)(minByte, *mipOff);
+    }
+    const UINT base = (minByte / windowBytes) * windowBytes;
+    if (*ownerOff < base || *expOff < base || *rcpOff < base ||
+        maxCoreByte - base >= windowBytes)
+        return {};
+    const unsigned ownerWord = (*ownerOff - base) / 4;
+    const unsigned expWord = (*expOff - base) / 4;
+    const unsigned rcpWord = (*rcpOff - base) / 4;
+    unsigned mipWord = ownerWord; // Sentinel (mipWord == ownerWord) disables optional mip bias if out of window.
+    UINT maxByte = maxCoreByte;
+    if (mipOff && (*mipOff % 4 == 0) && *mipOff >= base && *mipOff - base < windowBytes) {
+        mipWord = (*mipOff - base) / 4;
+        maxByte = (std::max)(maxByte, *mipOff);
+    }
+    const unsigned requiredRegs = (maxByte - base) / 16 + 1;
+    return {"pre-exposed scene color", *slot, base / 16, requiredRegs, 128,
+        SceneColor::PackWords(mipWord, ownerWord, expWord, rcpWord)};
 }
 
 SceneColor ProbeOpenLinear(Reflection& shader)
@@ -137,11 +253,14 @@ SceneColor ProbeOpenLinear(Reflection& shader)
     auto slot = Binding(shader, name, D3D_SIT_CBUFFER);
     if (!slot)
         return {};
-    auto& buffer = *shader.GetConstantBufferByName(name);
+    auto* cb = shader.GetConstantBufferByName(name);
+    if (!cb)
+        return {};
+    auto& buffer = *cb;
     constexpr auto settings = "SharedData::linearLightingSettings";
     auto* value = buffer.GetVariableByName(settings);
     D3D11_SHADER_VARIABLE_DESC var{};
-    if (!value || FAILED(value->GetDesc(&var)) || var.StartOffset % windowBytes != exposureOffset)
+    if (!value || FAILED(value->GetDesc(&var)) || (var.StartOffset % 4))
         return {};
     auto* type = StructAt(buffer, settings, var.StartOffset, 0);
     if (!type || !MembersMatch(type, {
@@ -150,8 +269,14 @@ SceneColor ProbeOpenLinear(Reflection& shader)
             {"diffuseGamma", 16, D3D_SVT_FLOAT},
         }))
         return {};
-    return {"linear scene color", *slot, (var.StartOffset - exposureOffset) / 16,
-        exposureOffset / 16 + 1, 256};
+    const UINT base = (var.StartOffset / windowBytes) * windowBytes;
+    if (var.StartOffset - base >= windowBytes)
+        return {};
+    const unsigned linearWord = (var.StartOffset - base) / 4;
+    const unsigned requiredRegs = (var.StartOffset - base) / 16 + 1;
+    // Use mipWord=1, ownerWord=0 so packedWords is always non-zero even when linearWord == 0.
+    return {"linear scene color", *slot, base / 16, requiredRegs, 256,
+        SceneColor::PackWords(1u, 0u, linearWord, linearWord)};
 }
 }
 
@@ -161,7 +286,7 @@ SceneColor ProbeSceneColor(const std::filesystem::path& shaders)
 #include "Common/SharedData.hlsli"
 float4 main() : SV_Target {
     if (SharedData::TonemapOwnerPostProcessing != 1) return 0;
-    return float4(SharedData::MipBias, SharedData::TonemapOwner,
+    return float4(0, SharedData::TonemapOwner,
         SharedData::PreExposure, SharedData::RcpPreExposure);
 }
 )")) {
@@ -240,7 +365,7 @@ float4 main(float4 pixel : SV_Position) : SV_Target {
         D3D11_SHADER_TYPE_DESC info{};
         return position && SUCCEEDED(position->GetDesc(&info)) && info.Offset == 32 &&
             info.Type == D3D_SVT_FLOAT && info.Class == D3D_SVC_VECTOR &&
-            info.Rows == 1 && info.Columns == 4 && info.Elements == (open ? 2 : 0) &&
+            info.Rows == 1 && info.Columns == 4 && info.Elements == (open ? 2u : 0u) &&
             MembersMatch(type, {
                 {"color", 0, D3D_SVT_FLOAT, 3}, {"fade", 12, D3D_SVT_FLOAT},
                 {"radius", 16, D3D_SVT_FLOAT}, {"invRadius", 20, D3D_SVT_FLOAT},
@@ -340,10 +465,14 @@ float4 main(float4 pixel : SV_Position) : SV_Target {
                 {fields.multipliers[2], "ambientMult"},
             }))
             return {};
+        const auto savedSharedRegs = result.sharedRegisters;
         if (sharedField({fields.scene[3], "SharedData::TonemapOwner", D3D_SVT_UINT}) &&
-            Offset(shared, {"SharedData::PreExposure", 0, D3D_SVT_FLOAT})) {
+            sharedField({fields.open[2], "SharedData::PreExposure", D3D_SVT_FLOAT}) &&
+            sharedField({fields.open[3], "SharedData::RcpPreExposure", D3D_SVT_FLOAT})) {
             fields.layout[2] = static_cast<unsigned>(LightEncoding::PreExposed);
         } else {
+            result.sharedRegisters = savedSharedRegs;
+            fields.scene[3] = fields.open[2] = fields.open[3] = 0;
             fields.layout[2] = static_cast<unsigned>(LightEncoding::Legacy);
             if (!members(lighting, {
                     {fields.linear[0], "enableLinearLighting", D3D_SVT_UINT},
@@ -379,21 +508,24 @@ float main(float4 pixel : SV_Position) : SV_Target {
                 D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2DARRAY);
             const auto atlas = Binding(*shadow.Get(), "LightLimitFix::ShadowAtlasTex", D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2D);
             const unsigned size = open ? 176 : 112;
-            auto* type = StructAt(*shadow->GetConstantBufferByName(dataName), "$Element", 0, size);
-            D3D11_SHADER_TYPE_DESC matrix{};
-            auto* projection = type ? type->GetMemberTypeByName("ShadowProj") : nullptr;
-            const bool projectionMatches = projection && SUCCEEDED(projection->GetDesc(&matrix)) && matrix.Offset == 0 &&
-                matrix.Type == D3D_SVT_FLOAT && matrix.Class == D3D_SVC_MATRIX_COLUMNS && matrix.Rows == 4 && matrix.Columns == 4;
-            const bool fieldsMatch = open ? MembersMatch(type, {
-                {"ShadowLightParam", 128, D3D_SVT_FLOAT, 4}, {"AtlasRect", 144, D3D_SVT_FLOAT, 4}, {"FadeParam", 160, D3D_SVT_FLOAT, 4},
-            }) : MembersMatch(type, {
-                {"Params", 64, D3D_SVT_FLOAT, 4}, {"Params2", 80, D3D_SVT_FLOAT, 4}, {"Origin", 96, D3D_SVT_FLOAT, 4},
-            });
-            if (data && maps && (!open || atlas) && projectionMatches && fieldsMatch &&
-                (open || lightMatches(StructAt(lightTable, "$Element", 0, stride)) &&
-                    MembersMatch(StructAt(lightTable, "$Element", 0, stride), {{"localShadowIndex", 72, D3D_SVT_UINT}}))) {
-                result.shadowStride = size;
-                result.shadowSlots = {*data, *maps, atlas.value_or(0)};
+            if (data && maps && (!open || atlas)) {
+                auto* buffer = shadow->GetConstantBufferByName(dataName);
+                auto* type = buffer ? StructAt(*buffer, "$Element", 0, size) : nullptr;
+                D3D11_SHADER_TYPE_DESC matrix{};
+                auto* projection = type ? type->GetMemberTypeByName("ShadowProj") : nullptr;
+                const bool projectionMatches = projection && SUCCEEDED(projection->GetDesc(&matrix)) && matrix.Offset == 0 &&
+                    matrix.Type == D3D_SVT_FLOAT && matrix.Class == D3D_SVC_MATRIX_COLUMNS && matrix.Rows == 4 && matrix.Columns == 4;
+                const bool fieldsMatch = open ? MembersMatch(type, {
+                    {"ShadowLightParam", 128, D3D_SVT_FLOAT, 4}, {"AtlasRect", 144, D3D_SVT_FLOAT, 4}, {"FadeParam", 160, D3D_SVT_FLOAT, 4},
+                }) : MembersMatch(type, {
+                    {"Params", 64, D3D_SVT_FLOAT, 4}, {"Params2", 80, D3D_SVT_FLOAT, 4}, {"Origin", 96, D3D_SVT_FLOAT, 4},
+                });
+                if (projectionMatches && fieldsMatch &&
+                    (open || (lightMatches(StructAt(lightTable, "$Element", 0, stride)) &&
+                        MembersMatch(StructAt(lightTable, "$Element", 0, stride), {{"localShadowIndex", 72, D3D_SVT_UINT}})))) {
+                    result.shadowStride = size;
+                    result.shadowSlots = {*data, *maps, atlas.value_or(0)};
+                }
             }
         }
     }

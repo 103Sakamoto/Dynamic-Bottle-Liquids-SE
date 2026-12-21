@@ -1,4 +1,17 @@
 build/
+out/
+.vs/
+.vscode/
+vcpkg_installed/
+CMakeUserPresets.json
 *.cso
 shader-build.json
 __pycache__/
+*.user
+*.suo
+*.pdb
+*.dll
+*.lib
+*.exp
+*.ilk
+*.log

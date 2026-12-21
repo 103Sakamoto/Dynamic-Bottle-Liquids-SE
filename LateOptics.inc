@@ -76,41 +76,51 @@ void hdrRender(RE::ImageSpaceEffect* effect,RE::BSTriShape* shape,RE::ImageSpace
 }
 
 using PostProcessingFn=void(*)(RE::ImageSpaceManager*,uint32_t,RE::RENDER_TARGET,void*,bool);
-PostProcessingFn originalPostProcessing{};
-template<BottleSceneBoundary Boundary>
-void worldPostProcessing(RE::ImageSpaceManager* manager,uint32_t flags,RE::RENDER_TARGET target,void* params,bool enabled){
-    if(auto* data=RE::BSGraphics::Renderer::GetRendererData())
-        if(auto* main=data->renderTargets[RE::RENDER_TARGET::kMAIN].texture)
-            resolveBottleScene(main,Boundary);
-    originalPostProcessing(manager,flags,target,params,enabled);
+PostProcessingFn originalStockPostProcessing{};
+PostProcessingFn originalWrapperPostProcessing{};
+std::uintptr_t postProcessingCallsite{};
+std::uintptr_t installedStockPostProcessingTarget{};
+bool postProcessingRechecked=false;
+
+void stockWorldPostProcessing(RE::ImageSpaceManager* manager,uint32_t flags,RE::RENDER_TARGET target,void* params,bool enabled){
+    if(!preUpscaleHookInstalled){
+        if(auto* data=RE::BSGraphics::Renderer::GetRendererData())
+            if(auto* main=data->renderTargets[RE::RENDER_TARGET::kMAIN].texture)
+                resolveBottleScene(main,BottleSceneBoundary::WorldPostProcessing);
+    }
+    originalStockPostProcessing(manager,flags,target,params,enabled);
 }
 
-void installWorldPostProcessingHook(){
+void preUpscaleWorldPostProcessing(RE::ImageSpaceManager* manager,uint32_t flags,RE::RENDER_TARGET target,void* params,bool enabled){
+    if(auto* data=RE::BSGraphics::Renderer::GetRendererData())
+        if(auto* main=data->renderTargets[RE::RENDER_TARGET::kMAIN].texture)
+            resolveBottleScene(main,BottleSceneBoundary::PreUpscaling);
+    originalWrapperPostProcessing(manager,flags,target,params,enabled);
+}
+
+bool IsRegisteredEngineFunction(std::uintptr_t address,std::size_t ownerOffset){
     const auto& game=REL::Module::get();
-    const auto version=game.version();
-    const bool se=version==REL::Version{1,5,97,0};
-    if(!se&&version!=REL::Version{1,6,1170,0})return;
-    const auto owner=REL::IDDatabase::get().try_id2offset(se?100430:107148);
-    if(!owner)return;
-    const auto callsite=game.base()+*owner+(se?0x1F0:0x1E7);
+    if(address<=game.base())return false;
+    const auto rva=static_cast<std::uint64_t>(address-game.base());
+    if(rva==0||rva==ownerOffset)return false;
+    static const REL::IDDatabase::Offset2ID o2i;
+    const auto it=std::lower_bound(o2i.begin(),o2i.end(),rva,
+        [](const auto& lhs,std::uint64_t rhs){return lhs.offset<rhs;});
+    return it!=o2i.end()&&it->offset==rva&&it->id!=(std::numeric_limits<std::uint64_t>::max)();
+}
+
+bool ReadCallRel32Target(std::uintptr_t callsite,std::uintptr_t& outEntry){
     std::array<std::uint8_t,5> call{};
     if(!::ReadProcessMemory(::GetCurrentProcess(),reinterpret_cast<const void*>(callsite),call.data(),call.size(),nullptr)||
-       call[0]!=0xE8)return;
+       call[0]!=0xE8)return false;
     std::int32_t displacement{};
     std::memcpy(&displacement,call.data()+1,sizeof(displacement));
-    auto entry=callsite+call.size()+displacement;
+    outEntry=callsite+call.size()+displacement;
+    return true;
+}
 
-    const auto text=game.segment(REL::Segment::textx);
-    if(entry>=text.address()&&entry-text.address()<text.size()&&::GetModuleHandleW(L"steam_api64.dll")){
-        // The stock call follows volumetrics and precedes the first post-processing read of MAIN.
-        // Hook only this world call. The callee can also be used by other render paths.
-        SKSE::AllocTrampoline(14);
-        originalPostProcessing=reinterpret_cast<PostProcessingFn>(entry);
-        SKSE::GetTrampoline().write_call<5>(callsite,&worldPostProcessing<BottleSceneBoundary::WorldPostProcessing>);
-        nativePostProcessingHookInstalled=true;
-        SKSE::log::info("[DBL-HDR] Stock world post-processing hook installed");
-        return;
-    }
+bool TryChainPostProcessingWrapper(std::uintptr_t entry){
+    if(preUpscaleHookInstalled)return true;
     HMODULE ownerModule{};
     auto moduleAt=[](std::uintptr_t address,HMODULE& module){
         return ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -120,35 +130,83 @@ void installWorldPostProcessingHook(){
         // CommonLib's 5-byte call uses a jump stub with an inline target.
         std::array<std::uint8_t,14> stub{};
         if(!::ReadProcessMemory(::GetCurrentProcess(),reinterpret_cast<const void*>(entry),stub.data(),stub.size(),nullptr)||
-           stub[0]!=0xFF||stub[1]!=0x25||stub[2]||stub[3]||stub[4]||stub[5])return;
+           stub[0]!=0xFF||stub[1]!=0x25||stub[2]||stub[3]||stub[4]||stub[5])return false;
         std::memcpy(&entry,stub.data()+6,sizeof(entry));
-        if(!moduleAt(entry,ownerModule))return;
+        if(!moduleAt(entry,ownerModule))return false;
     }
-    // Theo's producer owns this call before it hands MAIN to Community Shaders.
-    const bool theoProducer=ownerModule==::GetModuleHandleW(L"TheosRenderPipeline.dll");
+    const bool theoProducer=ownerModule&&ownerModule==::GetModuleHandleW(L"TheosRenderPipeline.dll");
+    const bool puredarkUpscaler=ownerModule&&(ownerModule==::GetModuleHandleW(L"SkyrimUpscaler.dll")||
+                                              ownerModule==::GetModuleHandleW(L"UpscalerBasePlugin.dll"));
     const auto frameworks=LoadedShaderFrameworks();
-    if(!theoProducer&&std::find(frameworks.begin(),frameworks.end(),ownerModule)==frameworks.end())return;
-    const auto* wrapper=theoProducer?"Theo's Render Pipeline":"Shader framework";
+    const bool shaderFramework=ownerModule&&std::find(frameworks.begin(),frameworks.end(),ownerModule)!=frameworks.end();
+    if(!theoProducer&&!puredarkUpscaler&&!shaderFramework)return false;
+    const auto* wrapper=theoProducer?"Theo's Render Pipeline":(puredarkUpscaler?"Skyrim Upscaler":"Shader framework");
 
     // Chain the wrapper at its entry and leave the engine callsite alone.
     auto* hook=reinterpret_cast<void*>(entry);
-    auto status=MH_CreateHook(hook,reinterpret_cast<void*>(&worldPostProcessing<BottleSceneBoundary::PreUpscaling>),
-                               reinterpret_cast<void**>(&originalPostProcessing));
+    auto status=MH_CreateHook(hook,reinterpret_cast<void*>(&preUpscaleWorldPostProcessing),
+                               reinterpret_cast<void**>(&originalWrapperPostProcessing));
     if(status==MH_OK){
         status=MH_EnableHook(hook);
         if(status!=MH_OK)MH_RemoveHook(hook);
     }
     if(status!=MH_OK){
         SKSE::log::warn("[DBL-upscaling] Could not chain the {} post-processing wrapper: {}",wrapper,MH_StatusToString(status));
-        return;
+        return false;
     }
     preUpscaleHookInstalled=true;
+    communityLighting.reuseOnUpscaling=true;
     SKSE::log::info("[DBL-upscaling] {} post-processing hook installed",wrapper);
+    return true;
+}
+
+void installWorldPostProcessingHook(){
+    const auto& game=REL::Module::get();
+    const auto version=game.version();
+    const bool se=version==REL::Version{1,5,97,0};
+    const bool ae=version==REL::Version{1,6,640,0}||version==REL::Version{1,6,659,0}||
+                  version==REL::Version{1,6,1170,0}||version==REL::Version{1,6,1179,0}||
+                  version==REL::Version{1,7,104,0};
+    if(!se&&!ae)return;
+    const auto owner=REL::IDDatabase::get().try_id2offset(se?100430:107148);
+    if(!owner)return;
+    const auto callsite=game.base()+*owner+(se?0x1F0:0x1E7);
+    std::uintptr_t entry{};
+    if(!ReadCallRel32Target(callsite,entry))return;
+    postProcessingCallsite=callsite;
+
+    const auto text=game.segment(REL::Segment::textx);
+    if(entry>=text.address()&&entry-text.address()<text.size()){
+        if(!IsRegisteredEngineFunction(entry,*owner)){
+            SKSE::log::warn("[DBL-HDR] Skipping world post-processing hook: unverified in-module target 0x{:X}",entry-game.base());
+            return;
+        }
+        // The stock call follows volumetrics and precedes the first post-processing read of MAIN.
+        // Hook only this world call. The callee can also be used by other render paths.
+        originalStockPostProcessing=reinterpret_cast<PostProcessingFn>(entry);
+        SKSE::GetTrampoline().write_call<5>(callsite,&stockWorldPostProcessing);
+        ReadCallRel32Target(callsite,installedStockPostProcessingTarget);
+        nativePostProcessingHookInstalled=true;
+        SKSE::log::info("[DBL-HDR] Stock world post-processing hook installed");
+        return;
+    }
+    TryChainPostProcessingWrapper(entry);
+}
+
+void recheckWorldPostProcessingHook(){
+    if(postProcessingRechecked)return;
+    postProcessingRechecked=true;
+    if(preUpscaleHookInstalled||!postProcessingCallsite)return;
+    std::uintptr_t currentEntry{};
+    if(!ReadCallRel32Target(postProcessingCallsite,currentEntry))return;
+    if(nativePostProcessingHookInstalled&&currentEntry==installedStockPostProcessingTarget)return;
+    TryChainPostProcessingWrapper(currentEntry);
 }
 
 void installHDRProbe(){
     REL::Relocation<std::uintptr_t> table{RE::VTABLE_ImageSpaceEffectHDR[0]};
-    originalHDRRender=reinterpret_cast<HDRRenderFn>(table.write_vfunc(1,&hdrRender));
+    originalHDRRender=reinterpret_cast<HDRRenderFn>(reinterpret_cast<std::uintptr_t*>(table.address())[1]);
+    table.write_vfunc(1,&hdrRender);
     SKSE::log::info("ImageSpaceEffectHDR::Render boundary hook installed");
 }
 

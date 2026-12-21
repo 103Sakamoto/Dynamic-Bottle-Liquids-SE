@@ -21,7 +21,7 @@ struct FrameCosts {
  std::array<uint64_t,gpuStages> gpuCalls{};
  double cpuMax=0,gpuMax=0;
  uint64_t lastComplete=0;unsigned sampleInterval=1;
- bool Selected()const{return serial%sampleInterval==0;}
+ bool Selected()const{return serial%std::max(1u,sampleInterval)==0;}
  bool Reliable() const {return gpuFrames>=30 && gpuFrames*100>=95*(gpuFrames+droppedFrames) && serial<=lastComplete+sampleInterval+8;}
  void CPU(unsigned stage,double ms){cpuCurrent[stage]+=ms;}
  uint64_t Begin(){auto& f=frames[serial];++f.pending;return serial;}

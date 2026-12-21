@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include "Simulation.h"
 // Clamp cached submission too: a slow/frozen simulation may not repack this frame.
 // Keep surface cells in their own category and preserve their burst phases.

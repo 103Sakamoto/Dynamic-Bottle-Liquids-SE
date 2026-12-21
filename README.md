@@ -6,22 +6,34 @@ Dynamic Bottle Liquids SE animates liquid in supported Skyrim Special Edition bo
 
 ## Installation
 
-Version **1.2.1** uses one Steam DLL with the matching SKSE and Address Library for your game version.
+Version **1.3.0** uses one DLL across Steam and GOG with the matching SKSE and Address Library for your game version.
 
-| Steam Skyrim SE | SKSE |
-| --- | --- |
-| 1.5.97 | 2.0.20 |
-| 1.6.640 | 2.2.3 |
-| 1.6.1170 | 2.2.6 |
-| 1.7.104 | 2.3.1 |
+| Skyrim SE / AE | Store | SKSE |
+| --- | --- | --- |
+| 1.5.97 | Steam | 2.0.20 |
+| 1.6.640 | Steam | 2.2.3 |
+| 1.6.659 | GOG | 2.2.3 (GOG) |
+| 1.6.1170 | Steam | 2.2.6 |
+| 1.6.1179 | GOG | 2.2.6 (GOG) |
+| 1.7.104 | Steam | 2.3.1 |
 
 Install the core and replace older DBL cores and shader overrides in your mod manager. The plugin is `SKSE/Plugins/DynamicBottleLiquidsSE.dll`. Move custom JSON layers from the old core’s `profiles.d` folder to `SKSE/Plugins/DynamicBottleLiquidsSE/profiles.d/`.
 
-Install the compatibility patches after the core and the bottle replacers they target. The 1.2 compatibility installer works with 1.2.1. The core contains Assorted Mesh Fixes-based vanilla bottles. Leave **General Potion Replacers** on **Skip** for vanilla, or select **RUSTIC ANIMATED POTIONS and POISONS** when using that replacer.
+Install the compatibility patches after the core and the bottle replacers they target. The 1.2 compatibility installer works with 1.3.0. The core contains Assorted Mesh Fixes-based vanilla bottles. Leave **General Potion Replacers** on **Skip** for vanilla, or select **RUSTIC ANIMATED POTIONS and POISONS** when using that replacer.
 
 For Unified Potions PBR, XMead PBR Clear, or Destrier Wine PBR, rerun PG Patcher after installing the DBL patch. Give the DBL meshes priority among PG Patcher’s inputs, then let the generated output overwrite the DBL patch.
 
 With Light Placer and a matching rules pack, select **Emission** for ElSopa or Medieval Potions and **Original glow only** for Skyking. RUSTIC and ElSopa Animated retain their original animated glow. Light placement follows the installed rules and winning models.
+
+## Changes in 1.3.0
+
+- Adds GOG Skyrim Anniversary Edition support (`1.6.659` and `1.6.1179`) alongside Steam `1.5.97`, `1.6.640`, `1.6.1170`, and `1.7.104` in a single DLL.
+- Includes bottle surface normal maps in 3D liquid-lens refraction, outer-glass refraction, and native-glass shell transmission, with a **Surface normal refraction** control in **Visual tuning**.
+- Fixes a render-thread crash when non-bottle Community Shaders TruePBR or custom materials pass through the draw hook, and validates live D3D11 vertex/index buffers on every hooked draw so stale pass tags cannot affect subsequent `BSEffectShader`, particle, or overlay draws.
+- Guards early soft-particle bottle replay against third-party Windows D3D11 context wrappers (such as ENB’s `d3d11.dll`) so wrapped contexts resolve cleanly at the post-processing boundary.
+- Unifies deferred and Reverse-Z main-target retention across all forward-rendered bottle profiles (including Vanilla AMF, Medieval Spirits, and Vergi’s bottle patches).
+- Improves multi-bottle GPU performance with specialized forward and direct-liquid shader permutations, screen-bounded refraction blur downsampling, batched constant-buffer replay, load-time circular/elliptical cavity polygon collapse, engine-matched front-face culling, and distant liquid texture LOD convergence, while adapting automatically to shifted Community Shaders and Open Shaders constant-buffer layouts.
+- Hardens Direct3D 11 pipeline state restoration (including scissor rects, OM/SRV restore ordering, and CS UAV counter preservation), `profiles.d` layer error isolation, and long-session wave phase stability.
 
 ## Changes in 1.2.1
 

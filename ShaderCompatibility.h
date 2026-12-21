@@ -8,6 +8,19 @@ namespace ShaderCompatibility {
 struct SceneColor {
     const char* name{};
     unsigned slot{}, firstRegister{}, requiredRegisters{}, flag{};
+    unsigned packedWords{}; // 6-bit word offsets in b9: mip | (owner<<6) | (exposure<<12) | (rcp<<18)
+
+    static constexpr unsigned PackWords(unsigned mip, unsigned owner, unsigned exposure, unsigned rcp) noexcept
+    {
+        return (mip & 63u) | ((owner & 63u) << 6u) | ((exposure & 63u) << 12u) | ((rcp & 63u) << 18u);
+    }
+
+    constexpr bool IsDefaultLayout() const noexcept
+    {
+        return flag == 0 ||
+               (flag == 128 && packedWords == PackWords(19u, 23u, 40u, 41u)) ||
+               (flag == 256 && packedWords == PackWords(1u, 0u, 40u, 40u));
+    }
 };
 
 SceneColor ProbeSceneColor(const std::filesystem::path& shaders);

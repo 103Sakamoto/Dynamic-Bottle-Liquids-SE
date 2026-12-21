@@ -59,6 +59,14 @@ struct BottleProjection {
         tiles={};atlasSizes={};tileBuilds=tileHits=0;
         submittedFrame=snapshotFrame=receiverFrame=maskFrame=~0ull;
     }
+    void ReleaseExternal(){
+        Reset();
+        snapshot.Reset();snapshotView.Reset();
+        currentDepthTexture.Reset();currentDepth.Reset();
+        shadow.Reset();receiverDepth.Reset();maskSource.Reset();
+        privateMask={};openMask=false;
+        world={};camera={};lights={};donorLights={};localDonor={};receiverLights={};receiverWorld={};
+    }
 
     void Initialize(ID3D11Device* device,const std::filesystem::path& directory){
         InitTiles(device,directory);
@@ -412,9 +420,29 @@ private:
         ComPtr<ID3D11DeviceContext1> ranged;
         ctx->QueryInterface(IID_PPV_ARGS(&ranged));
         const UINT vertexSlots[]={0,2,7,8,9,10,12}, pixelSlots[]={2,9,10,11};
-        NativeConstantSlice oldVS[std::size(vertexSlots)],oldPS[std::size(pixelSlots)];
-        for(size_t i=0;i<std::size(vertexSlots);++i)oldVS[i].Read(ctx,ranged.Get(),true,vertexSlots[i]);
-        for(size_t i=0;i<std::size(pixelSlots);++i)oldPS[i].Read(ctx,ranged.Get(),false,pixelSlots[i]);
+        struct ProjectionBindingsGuard {
+            ID3D11DeviceContext* ctx;
+            ID3D11DeviceContext1* ranged;
+            const UINT* vSlots;size_t vCount;
+            const UINT* pSlots;size_t pCount;
+            NativeConstantSlice oldVS[7],oldPS[4];
+            ComPtr<ID3D11ShaderResourceView> previousCluster;
+            NativeConstantSlice previousStrict;
+            bool maskBound=false;
+            ProjectionBindingsGuard(ID3D11DeviceContext* c,ID3D11DeviceContext1* r,const UINT* vs,size_t vc,const UINT* ps,size_t pc)
+                :ctx(c),ranged(r),vSlots(vs),vCount(vc),pSlots(ps),pCount(pc){
+                for(size_t i=0;i<vCount;++i)oldVS[i].Read(ctx,ranged,true,vSlots[i]);
+                for(size_t i=0;i<pCount;++i)oldPS[i].Read(ctx,ranged,false,pSlots[i]);
+            }
+            ~ProjectionBindingsGuard(){
+                if(maskBound){
+                    auto* old=previousCluster.Get();ctx->VSSetShaderResources(35,1,&old);
+                    previousStrict.Bind(ctx,ranged,true,3);
+                }
+                for(size_t i=0;i<vCount;++i)oldVS[i].Bind(ctx,ranged,true,vSlots[i]);
+                for(size_t i=0;i<pCount;++i)oldPS[i].Bind(ctx,ranged,false,pSlots[i]);
+            }
+        } bindingsGuard(ctx,ranged.Get(),vertexSlots,std::size(vertexSlots),pixelSlots,std::size(pixelSlots));
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ctx->GSSetShader(nullptr,nullptr,0);
@@ -449,14 +477,13 @@ private:
         localDonor.Bind(ctx,ranged.Get(),true,8);
         camera.Bind(ctx,ranged.Get(),true,12);
 
-        ComPtr<ID3D11ShaderResourceView> previousCluster;
-        NativeConstantSlice previousStrict;
         if(writingMask){
             ComPtr<ID3D11ShaderResourceView> cluster;
             ctx->PSGetShaderResources(35,1,&cluster);
-            ctx->VSGetShaderResources(35,1,&previousCluster);
+            ctx->VSGetShaderResources(35,1,&bindingsGuard.previousCluster);
             auto* clusterView=cluster.Get();ctx->VSSetShaderResources(35,1,&clusterView);
-            previousStrict.Read(ctx,ranged.Get(),true,3);
+            bindingsGuard.previousStrict.Read(ctx,ranged.Get(),true,3);
+            bindingsGuard.maskBound=true;
             NativeConstantSlice strict;strict.Read(ctx,ranged.Get(),false,3);
             strict.Bind(ctx,ranged.Get(),true,3);
             auto* relative=relativeCaster.Get();
@@ -472,12 +499,6 @@ private:
         if(marked)annotation->BeginEvent(writingMask?L"DBL fireplace shadow mask":L"DBL bottle caustic");
         {dblui::GPUCost timing(ctx,writingMask?dblui::GPUStage::Compose:dblui::GPUStage::CausticReceiver);ctx->Draw(4,0);}
         if(marked)annotation->EndEvent();
-        if(writingMask){
-            auto* old=previousCluster.Get();ctx->VSSetShaderResources(35,1,&old);
-            previousStrict.Bind(ctx,ranged.Get(),true,3);
-        }
-        for(size_t i=0;i<std::size(vertexSlots);++i)oldVS[i].Bind(ctx,ranged.Get(),true,vertexSlots[i]);
-        for(size_t i=0;i<std::size(pixelSlots);++i)oldPS[i].Bind(ctx,ranged.Get(),false,pixelSlots[i]);
     }
 
     NativeConstantSlice world,camera,lights,donorLights,localDonor,receiverLights,receiverWorld;

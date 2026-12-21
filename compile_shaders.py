@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 
 SOURCE = Path(__file__).resolve().parent
 COMPILER = Path(os.environ["SystemRoot"]) / "System32/d3dcompiler_47.dll"
+D3D_COMPILE_STANDARD_FILE_INCLUDE = c.c_void_p(1)
+D3DCOMPILE_OPTIMIZATION_LEVEL3 = 1 << 15
 
 
 class Macro(c.Structure):
@@ -35,8 +37,15 @@ def data(blob):
 jobs = [
     ('Bottle', 'BottleVertex', 'VSMain', 'vs_5_0', ['DBL_VERTEX']),
     ('Bottle', 'BottleImmediate', 'PSMain', 'ps_5_0', []),
+    ('Bottle', 'BottleDirectLiquid', 'PSMain', 'ps_5_0', ['DBL_NO_REFRACTION']),
+    ('Bottle', 'BottleDirectLiquidOnlyCS', 'PSMain', 'ps_5_0', ['DBL_NO_REFRACTION', 'DBL_LIQUID_ONLY', 'DBL_CS_PREEXPOSED_ONLY']),
+    ('Bottle', 'BottleDirectLiquidOnlyOpen', 'PSMain', 'ps_5_0', ['DBL_NO_REFRACTION', 'DBL_LIQUID_ONLY', 'DBL_CS_OPEN_ONLY']),
+    ('Bottle', 'BottleDirectLiquidOnlyVanilla', 'PSMain', 'ps_5_0', ['DBL_NO_REFRACTION', 'DBL_LIQUID_ONLY', 'DBL_VANILLA_ONLY']),
     ('Bottle', 'BottleOptical', 'PSMain', 'ps_5_0', ['DBL_OPTICAL']),
     ('Bottle', 'BottleForward', 'PSMain', 'ps_5_0', ['DBL_OPTICAL', 'DBL_FORWARD']),
+    ('Bottle', 'BottleForwardCS', 'PSMain', 'ps_5_0', ['DBL_OPTICAL', 'DBL_FORWARD', 'DBL_CS_PREEXPOSED_ONLY']),
+    ('Bottle', 'BottleForwardOpen', 'PSMain', 'ps_5_0', ['DBL_OPTICAL', 'DBL_FORWARD', 'DBL_CS_OPEN_ONLY']),
+    ('Bottle', 'BottleForwardVanilla', 'PSMain', 'ps_5_0', ['DBL_OPTICAL', 'DBL_FORWARD', 'DBL_VANILLA_ONLY']),
     ('OpticalCompose', 'ComposeVertex', 'VS', 'vs_5_0', []),
     ('OpticalCompose', 'ComposePixel', 'PS', 'ps_5_0', []),
     ('NativeCapture', 'NativeCapture', 'main', 'cs_5_0', []),
@@ -68,13 +77,15 @@ def compile_job(job, output_dir):
     code = c.c_void_p()
     err = c.c_void_p()
     hr = compile_from_file(
-        str(SOURCE / (source + '.hlsl')), macros, c.c_void_p(1), entry.encode(),
-        target.encode(), 1 << 15, 0, c.byref(code), c.byref(err),
+        str(SOURCE / (source + '.hlsl')), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry.encode(),
+        target.encode(), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, c.byref(code), c.byref(err),
     )
     try:
+        diagnostics = data(err).decode(errors='replace').strip() if err.value else ''
         if hr < 0:
-            message = data(err).decode(errors='replace') if err.value else ''
-            raise RuntimeError(f'{name} ({entry}, {target}) failed with {hr & 0xffffffff:#x}: {message}')
+            raise RuntimeError(f'{name} ({entry}, {target}) failed with {hr & 0xffffffff:#x}: {diagnostics}')
+        if diagnostics:
+            print(f'{name} warnings:\n{diagnostics}', flush=True)
         output = output_dir / (name + '.cso')
         output.write_bytes(data(code))
         print(name, 'compiled', flush=True)
@@ -86,7 +97,7 @@ def compile_job(job, output_dir):
 
 def build(output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
-    includes = ['CommunityLighting.hlsli', 'CommunityShadows.hlsli', 'GlassSceneColor.hlsli', 'RefractionCamera.hlsli', 'SceneViewport.hlsli']
+    includes = sorted(path.name for path in SOURCE.glob('*.hlsli'))
     sources = dict.fromkeys([job[0] + '.hlsl' for job in jobs] + includes + [Path(__file__).name])
     inputs = {name: hashlib.sha256((SOURCE / name).read_bytes()).hexdigest() for name in sources}
     compiler_hash = hashlib.sha256(COMPILER.read_bytes()).hexdigest()
@@ -102,7 +113,7 @@ def build(output_dir):
         pass
     with TemporaryDirectory(dir=output_dir) as folder:
         staging = Path(folder)
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(jobs), os.cpu_count() or 4)) as pool:
             futures = [pool.submit(compile_job, job, staging) for job in jobs]
             for future in futures:
                 future.result()

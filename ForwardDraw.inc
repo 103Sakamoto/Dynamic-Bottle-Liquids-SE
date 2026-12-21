@@ -52,14 +52,18 @@ struct ForwardBindings {
 #include "ForwardCapture.inc"
 struct ForwardDraws {
     static constexpr UINT bottleStride=((sizeof(GPU)+255)/256)*256,bottlesPerUpload=65536/bottleStride;
-    struct Record {std::string profileName;uintptr_t instance=0;ForwardBindings state;ComPtr<ID3D11Buffer> copies[7],singleUpload,strictCopy;GPU bottleData{};bool upload=false;UINT count{},start{};INT base{};};
+    struct Record {std::string profileName;uintptr_t instance=0;ForwardBindings state;ComPtr<ID3D11Buffer> copies[7],singleUpload,strictCopy;GPU bottleData{};ID3D11RasterizerState* drawRaster=nullptr;bool upload=false,csActive=false;float cameraDistance=0;UINT count{},start{};INT base{};};
     std::vector<Record> records;size_t used=0;
+    std::vector<size_t> drawOrder;
+    bool screenBoundsValid=false,hasScreenBounds=false;
+    float screenMinX=0,screenMinY=0,screenMaxX=0,screenMaxY=0;
     std::vector<ComPtr<ID3D11Buffer>> uploads;
     ForwardCapture packing;bool optimized=true,packed=false;
     bool lastPacked=false;size_t lastTransfers=0;
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> cachedContext;ComPtr<ID3D11DeviceContext1> extended;
-    ComPtr<ID3D11PixelShader> shader;
+    ComPtr<ID3D11PixelShader> shader,shaderCS,shaderOpen,shaderVanilla;
     SceneSnapshot snapshot;
+    SceneViewportBuffer downsampleBounds;
     NativeConstantSlice glassColorStorage,glassColor;
     static constexpr bool optimizeLightingCopies=true;
     bool enabled=false,borrowSceneDepth=true;
@@ -71,7 +75,7 @@ struct ForwardDraws {
         return bool(glassColor.buffer);
     }
     bool capture(ID3D11DeviceContext* c,UINT count,UINT start,INT base,const GPU* bottleData=nullptr,ForwardBindings* captured=nullptr,const char* name=nullptr,uintptr_t instance=0,
-        bool clusteredLighting=false,const NativeConstantSlice* pendingGlassColor=nullptr){
+        bool clusteredLighting=false,const NativeConstantSlice* pendingGlassColor=nullptr,float cameraDistance=0.f,ID3D11RasterizerState* drawRaster=nullptr){
         if(used==records.size())records.emplace_back();auto& r=records[used];
         r.instance=0;if(dblui::Extensive()&&name){r.profileName=name;r.instance=instance;}
         if(cachedContext.Get()!=c){cachedContext=c;device.Reset();extended.Reset();c->GetDevice(&device);c->QueryInterface(IID_PPV_ARGS(&extended));}
@@ -79,6 +83,16 @@ struct ForwardDraws {
         const bool csActive=clusteredLighting&&r.state.csStrict&&
             communityLighting.capture(c,r.state.extended.Get(),pendingGlassColor,glassColor);
         const bool capturedGlass=pendingGlassColor&&captureGlassColor(c,*pendingGlassColor);
+        struct FirstCaptureRollback {
+            ForwardDraws& owner;
+            bool committed=false;
+            ~FirstCaptureRollback(){
+                if(!committed&&owner.used==0){
+                    owner.glassColor={};
+                    communityLighting.clear();
+                }
+            }
+        } rollback{*this};
         if(clusteredLighting&&communityLighting.layout){
             static bool reported[2]{};
             if(!reported[csActive]){reported[csActive]=true;SKSE::log::info("[DBL-CS-lighting] Replay using {} lighting",csActive?"clustered":"native fallback");}
@@ -116,10 +130,39 @@ struct ForwardDraws {
             if(!r.strictCopy||old.ByteWidth!=d.ByteWidth){r.strictCopy.Reset();d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=d.MiscFlags=d.StructureByteStride=0;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;check(device->CreateBuffer(&d,nullptr,&r.strictCopy));}
             {dblui::GPUCost timing(c,dblui::GPUStage::Prepare);c->CopyResource(r.strictCopy.Get(),r.state.csStrict.Get());}r.state.csStrict=r.strictCopy;
         }
-        r.count=count;r.start=start;r.base=base;++used;
+        r.count=count;r.start=start;r.base=base;r.csActive=csActive;r.cameraDistance=cameraDistance;r.drawRaster=drawRaster;++used;
+        rollback.committed=true;
         return csActive;
     }
-    void clear(){for(size_t i=0;i<used;++i)records[i].state={};used=0;packed=false;glassColor={};communityLighting.clear();}
+    void recordScreenBounds(const RE::NiBound& bound,float vpWidth,float vpHeight){
+        if(!hasScreenBounds){screenBoundsValid=true;hasScreenBounds=true;screenMinX=1e30f;screenMinY=1e30f;screenMaxX=-1e30f;screenMaxY=-1e30f;}
+        if(!screenBoundsValid)return;
+        auto* cam=RE::Main::WorldRootCamera();
+        if(!cam){screenBoundsValid=false;return;}
+        const float r=std::max(bound.radius,6.f);
+        if(!std::isfinite(r)||!std::isfinite(bound.center.x)||!std::isfinite(bound.center.y)||!std::isfinite(bound.center.z)){screenBoundsValid=false;return;}
+        const auto& m=cam->GetRuntimeData().worldToCam;
+        const RE::NiRect<float> port{0.f,1.f,1.f,0.f};
+        float bottleMinX=1e30f,bottleMinY=1e30f,bottleMaxX=-1e30f,bottleMaxY=-1e30f;
+        for(int mask=0;mask<8;++mask){
+            RE::NiPoint3 pt{
+                bound.center.x+((mask&1)?r:-r),
+                bound.center.y+((mask&2)?r:-r),
+                bound.center.z+((mask&4)?r:-r)};
+            float sx=0,sy=0,sz=0;
+            if(!RE::NiCamera::WorldPtToScreenPt3(m,port,pt,sx,sy,sz,1e-5f)||sz<=0.f||sz>=1.f){
+                screenBoundsValid=false;
+                return;
+            }
+            const float px=sx*vpWidth;
+            const float py=(1.f-sy)*vpHeight;
+            bottleMinX=std::min(bottleMinX,px);bottleMaxX=std::max(bottleMaxX,px);
+            bottleMinY=std::min(bottleMinY,py);bottleMaxY=std::max(bottleMaxY,py);
+        }
+        screenMinX=std::min(screenMinX,bottleMinX);screenMaxX=std::max(screenMaxX,bottleMaxX);
+        screenMinY=std::min(screenMinY,bottleMinY);screenMaxY=std::max(screenMaxY,bottleMaxY);
+    }
+    void clear(){for(size_t i=0;i<used;++i)records[i].state={};used=0;packed=false;hasScreenBounds=false;screenBoundsValid=false;glassColor={};communityLighting.clear();}
     void finishCapture(ID3D11DeviceContext* c){
         if(packed)packing.finish(c,extended.Get(),used,optimizeLightingCopies);
         for(size_t begin=0;begin<used;begin+=bottlesPerUpload){
@@ -133,20 +176,53 @@ struct ForwardDraws {
         ID3D11DepthStencilView* sceneDepth,ID3D11DepthStencilView* nearestDepth,ID3D11BlendState* opaque,ID3D11DepthStencilState* nearest,
         const D3D11_VIEWPORT& viewport,bool reverseTarget,bool scaledForward){
         auto lightLock=communityLighting.watch.Acquire(c);
-        CSLightingRestore csRestore(c,communityLighting.ready);
-        OpticalState pipeline(c);ForwardBindings saved;saved.read(c);
+        auto* knownExtended=cachedContext.Get()==c?extended.Get():nullptr;
+        CSLightingRestore csRestore(c,communityLighting.ready,knownExtended);
+        OpticalState pipeline(c);ForwardBindings saved;saved.read(c,knownExtended);
         GlassSceneColor::Binding glassColorBinding(c,saved.extended.Get(),glassColor.buffer?&glassColor:nullptr);
         struct Restore {ID3D11DeviceContext* c;ForwardBindings& b;~Restore(){b.bind(c);}} restore{c,saved};
         V4 info{},view{};
-        c->OMSetRenderTargets(1,&target,sceneDepth);c->RSSetViewports(1,&viewport);
+        const auto vpTexels=SceneViewportBuffer::texels(ViewportArea(viewport));
+        dblrefraction::Texels activeMipRegion=vpTexels;
+        // Avoid binding writable sceneDepth to OM here so D3D11 does not hazard-strip
+        // engine depth SRVs bound on PS slots >= 16.
+        c->RSSetViewports(1,&viewport);
         {
             lastPacked=packed;lastTransfers=packed?(used+ForwardCapture::perChunk-1)/ForwardCapture::perChunk:used*5;
             finishCapture(c);
-            if(!snapshot.capture(c,info,view,borrowSceneDepth,false,nullptr,reverseTarget,scaledForward))
+            dblrefraction::Texels boundedRegion{};
+            const dblrefraction::Texels* regionPtr=nullptr;
+            if(hasScreenBounds&&screenBoundsValid&&screenMaxX>=screenMinX&&screenMaxY>=screenMinY){
+                const int pad=std::max(160,int(0.12f*std::max(viewport.Width,viewport.Height)));
+                boundedRegion={
+                    std::clamp(int(std::floor(screenMinX))-pad,vpTexels[0],vpTexels[2]),
+                    std::clamp(int(std::floor(screenMinY))-pad,vpTexels[1],vpTexels[3]),
+                    std::clamp(int(std::ceil(screenMaxX))+pad,vpTexels[0],vpTexels[2]),
+                    std::clamp(int(std::ceil(screenMaxY))+pad,vpTexels[1],vpTexels[3])};
+                if(boundedRegion[2]>=boundedRegion[0]&&boundedRegion[3]>=boundedRegion[1])regionPtr=&boundedRegion;
+            }
+            if(!snapshot.capture(c,info,view,borrowSceneDepth,false,nullptr,reverseTarget,scaledForward,regionPtr,target,sceneDepth))
                 throw std::runtime_error("Forward final scene snapshot unavailable: "+snapshot.status);
+            if(regionPtr&&(snapshot.copiedLimitedRegion||(snapshot.blur.valid&&snapshot.blur.builtLimited)))activeMipRegion=*regionPtr;
         }
+        downsampleBounds.update(c,activeMipRegion);
+        SceneViewportBinding forwardMipBounds(c,downsampleBounds.buffer.Get(),false);
         c->OMSetRenderTargets(1,&target,nearestDepth);c->OMSetBlendState(opaque,nullptr,~0u);c->OMSetDepthStencilState(nearest,0);
-        c->RSSetViewports(1,&viewport);c->RSSetState(raster.Get());c->VSSetShader(vs.Get(),nullptr,0);c->PSSetShader(shader.Get(),nullptr,0);c->GSSetShader(nullptr,nullptr,0);
+        ID3D11RasterizerState* boundRS=raster.Get();
+        c->RSSetViewports(1,&viewport);c->RSSetState(boundRS);c->VSSetShader(vs.Get(),nullptr,0);
+        ID3D11PixelShader* boundPS=nullptr;
+        const bool fastSceneLayout=GlassSceneColor::layout.IsDefaultLayout();
+        auto selectForwardPS=[&](bool csActive)->ID3D11PixelShader*{
+            if(csActive&&communityLighting.layout){
+                const auto enc=communityLighting.layout->parameters.layout[2];
+                if(fastSceneLayout&&GlassSceneColor::layout.flag==128&&glassColor.buffer&&
+                   enc==unsigned(ShaderCompatibility::LightEncoding::PreExposed)&&shaderCS)return shaderCS.Get();
+                if(fastSceneLayout&&enc==unsigned(ShaderCompatibility::LightEncoding::Open)&&shaderOpen)return shaderOpen.Get();
+                return shader.Get();
+            }
+            return (fastSceneLayout&&shaderVanilla)?shaderVanilla.Get():shader.Get();
+        };
+        c->GSSetShader(nullptr,nullptr,0);
         c->IASetInputLayout(layout.Get());c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         auto* scene=snapshot.colorView.Get();auto* depth=snapshot.sampledDepth();auto* sampler=snapshot.sampler.Get();
         auto* blurred=snapshot.blur.view();c->PSSetShaderResources(12,1,&blurred);c->PSSetShaderResources(14,1,&depth);c->PSSetShaderResources(15,1,&scene);
@@ -158,8 +234,20 @@ struct ForwardDraws {
         if(communityLighting.ready)communityLighting.bind(c,saved.extended.Get(),communityLighting.snapshot);
         const bool detailed=dblui::Extensive();
         dblui::GPUCost passTiming(c,dblui::GPUStage::Draw,!detailed&&used!=0);
+        drawOrder.resize(used);
+        for(size_t i=0;i<used;++i)drawOrder[i]=i;
+        if(used>1){
+            std::stable_sort(drawOrder.begin(),drawOrder.end(),[&](size_t a,size_t b){
+                return records[a].cameraDistance<records[b].cameraDistance;
+            });
+        }
         for(size_t i=0;i<used;++i){
-            const auto& r=records[i];r.state.bind(c,optimized&&i?&records[i-1].state:nullptr,true);
+            const auto& r=records[drawOrder[i]];
+            auto* wantedRS=r.drawRaster?r.drawRaster:raster.Get();
+            if(wantedRS!=boundRS){c->RSSetState(wantedRS);boundRS=wantedRS;}
+            auto* wantedPS=selectForwardPS(r.csActive);
+            if(wantedPS!=boundPS){c->PSSetShader(wantedPS,nullptr,0);boundPS=wantedPS;}
+            r.state.bind(c,optimized&&i?&records[drawOrder[i-1]].state:nullptr,true);
             dblui::GPUCost timing(c,dblui::GPUStage::Draw,detailed);dblui::LabelDraw(timing.token,r.profileName.c_str(),r.instance);original(c,r.count,r.start,r.base);
         }
     }

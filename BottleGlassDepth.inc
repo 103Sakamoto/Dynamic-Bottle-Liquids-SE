@@ -1,3 +1,9 @@
+struct BottledDepthCache {
+    ComPtr<ID3D11DepthStencilView> previous;
+    BottledDepthSource converted=BottledDepthSource::None;
+    void reset(){ previous.Reset(); converted=BottledDepthSource::None; }
+} bottledDepthCache;
+
 // Scope glass compatibility to the actual world color and floating-point
 // depth/stencil views. The engine's main-depth slot may name a different view.
 bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx){
@@ -7,14 +13,12 @@ bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx){
     ctx->OMGetRenderTargets(1,&color,&depthView);
     if(!depthView||!IsMainSceneTarget(color.Get()))return false;
 
-    static ComPtr<ID3D11DepthStencilView> previous;
-    static BottledDepthSource converted=BottledDepthSource::None;
-    if(previous!=depthView){
-        previous=depthView;
-        converted=IdentifyBottledDepth(*depthView.Get());
-        if(converted!=BottledDepthSource::None){
+    if(bottledDepthCache.previous!=depthView){
+        bottledDepthCache.previous=depthView;
+        bottledDepthCache.converted=IdentifyBottledDepth(*depthView.Get());
+        if(bottledDepthCache.converted!=BottledDepthSource::None){
             static bool reportedResource=false,reportedView=false;
-            const bool resource=converted==BottledDepthSource::NamedResource;
+            const bool resource=bottledDepthCache.converted==BottledDepthSource::NamedResource;
             bool& reported=resource?reportedResource:reportedView;
             if(!reported){
                 reported=true;
@@ -22,7 +26,7 @@ bool UsesBottledWorldGlassDepth(ID3D11DeviceContext* ctx){
             }
         }
     }
-    return converted!=BottledDepthSource::None;
+    return bottledDepthCache.converted!=BottledDepthSource::None;
 }
 
 bool IsNativeGlassColorPass(ID3D11DeviceContext* ctx){

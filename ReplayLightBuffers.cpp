@@ -1,4 +1,5 @@
 #include "ReplayLightBuffers.h"
+#include "NativeD3D11.h"
 
 #include <d3d11on12.h>
 #include <MinHook.h>
@@ -17,10 +18,7 @@ struct Hook {
 };
 
 bool NativeEntry(void* address) noexcept {
-    HMODULE owner{};
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(address),&owner)&&
-        owner==GetModuleHandleW(L"d3d11.dll");
+    return dbl::native_d3d11::OwnsAddress(address);
 }
 }
 
@@ -35,7 +33,7 @@ struct ReplayLightBuffers::Hooks {
         static inline Method original{};
         static Return STDMETHODCALLTYPE Call(ID3D11DeviceContext* context,Args... args){
             auto* owner=installed.load(std::memory_order_acquire);
-            if(owner&&context==owner->native.Get()){
+            if(owner&&owner->armed.load(std::memory_order_acquire)&&context==owner->native.Get()){
                 auto lock=owner->Acquire(context);
                 Before(*owner,args...);
                 return original(context,args...);
@@ -94,6 +92,12 @@ struct ReplayLightBuffers::Hooks {
     static inline std::array<Hook,17> entries{};
 };
 
+ReplayLightBuffers::~ReplayLightBuffers() noexcept{
+    armed.store(false,std::memory_order_release);
+    ReplayLightBuffers* expected=this;
+    Hooks::installed.compare_exchange_strong(expected,nullptr,std::memory_order_acq_rel);
+}
+
 bool ReplayLightBuffers::Install(ID3D11DeviceContext* context,ID3D11DeviceContext1* ranged) noexcept{
     if(attempted)return Available(context);
     attempted=true;
@@ -116,7 +120,8 @@ bool ReplayLightBuffers::Install(ID3D11DeviceContext* context,ID3D11DeviceContex
     }
     if(device)device->GetImmediateContext(&immediate);
     Microsoft::WRL::ComPtr<ID3D11Multithread> nativeLock;
-    if(immediate.Get()!=context||FAILED(context->QueryInterface(IID_PPV_ARGS(&nativeLock)))){
+    if(immediate.Get()!=context||!dbl::native_d3d11::OwnsObject(context)||
+       !dbl::native_d3d11::OwnsObject(device.Get())||FAILED(context->QueryInterface(IID_PPV_ARGS(&nativeLock)))){
         status="native device ownership is unverified";
         return false;
     }
@@ -162,11 +167,14 @@ bool ReplayLightBuffers::Available(ID3D11DeviceContext* context)const noexcept{
 }
 
 void ReplayLightBuffers::Arm(ID3D11Buffer* list,ID3D11Buffer* grid,void* client,Freeze freeze) noexcept{
+    auto lock=Acquire(native.Get());
     pending={list,grid,client,freeze};
+    armed.store(freeze!=nullptr,std::memory_order_release);
 }
 
 void ReplayLightBuffers::Disarm() noexcept{
     auto lock=Acquire(native.Get());
+    armed.store(false,std::memory_order_release);
     pending={};
 }
 
@@ -188,6 +196,7 @@ void ReplayLightBuffers::BeforeBind(UINT count,ID3D11UnorderedAccessView* const*
 
 void ReplayLightBuffers::BeforeUnknownWrite() noexcept{
     const auto previous=pending;
+    armed.store(false,std::memory_order_release);
     pending={};
     if(previous.freeze)previous.freeze(previous.client);
 }

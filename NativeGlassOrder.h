@@ -13,6 +13,12 @@ struct NativeGlassOrder {
     bool active=false;
     bool previewReplaced=false;
 
+    static std::vector<States>& Cache(){
+        static std::vector<States> cache;
+        return cache;
+    }
+    static void ResetCache(){ Cache().clear(); }
+
     template<class Draw>
     bool Begin(ID3D11DeviceContext* ctx,Draw draw,UINT count,UINT start,INT base,bool drawRear=true){
         ComPtr<ID3D11RasterizerState> state;ctx->RSGetState(&state);
@@ -20,7 +26,7 @@ struct NativeGlassOrder {
         D3D11_RASTERIZER_DESC desc{};state->GetDesc(&desc);
         if(desc.CullMode!=D3D11_CULL_NONE)return false;
         // A small retained-state cache avoids creating raster states per bottle.
-        static std::vector<States> cache;
+        auto& cache=Cache();
         States* found=nullptr;
         for(auto& entry:cache)if(entry.original.Get()==state.Get()){found=&entry;break;}
         if(!found){
@@ -34,14 +40,25 @@ struct NativeGlassOrder {
         }
         original=state;front=found->front;context=ctx;
         if(drawRear){
+            struct RestoreRaster {
+                ID3D11DeviceContext* ctx;
+                ID3D11RasterizerState* state;
+                ~RestoreRaster(){ ctx->RSSetState(state); }
+            } restore{ctx,original.Get()};
             ctx->RSSetState(found->rear.Get());
             draw(ctx,count,start,base);
-            ctx->RSSetState(original.Get());
         }
         active=true;return true;
     }
     template<class Draw>
     void Finish(Draw draw,UINT count,UINT start,INT base){
-        context->RSSetState(front.Get());draw(context,count,start,base);context->RSSetState(original.Get());active=false;
+        struct RestoreRaster {
+            ID3D11DeviceContext* ctx;
+            ID3D11RasterizerState* state;
+            bool& activeFlag;
+            ~RestoreRaster(){ ctx->RSSetState(state); activeFlag=false; }
+        } restore{context,original.Get(),active};
+        context->RSSetState(front.Get());
+        draw(context,count,start,base);
     }
 };

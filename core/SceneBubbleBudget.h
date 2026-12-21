@@ -51,18 +51,24 @@ inline void AllocateSceneBubbles(std::vector<BubbleBudgetRequest>& requests){
         const auto x=score(a),y=score(b);return x!=y?x>y:a.id<b.id;
     });
     unsigned remaining=maximum;
-    std::vector<unsigned> quotas(requests.size());
-    for(unsigned i=0;i<requests.size();++i)if(requests[i].held){
-        quotas[i]=std::min(remaining,requests[i].demand.Total());remaining-=quotas[i];
+    thread_local std::vector<unsigned> quotas;
+    thread_local std::vector<double> scores;
+    quotas.assign(requests.size(),0);
+    scores.resize(requests.size());
+    for(unsigned i=0;i<requests.size();++i){
+        scores[i]=score(requests[i]);
+        if(requests[i].held){
+            quotas[i]=std::min(remaining,requests[i].demand.Total());remaining-=quotas[i];
+        }
     }
     // Weighted distribution with saturation: unused capacity flows to other
     // bottles. Deterministic rank resolves integer remainders, not draw order.
     while(remaining){
-        double total=0;for(unsigned i=0;i<requests.size();++i)if(!requests[i].held&&quotas[i]<requests[i].demand.Total())total+=score(requests[i]);
+        double total=0;for(unsigned i=0;i<requests.size();++i)if(!requests[i].held&&quotas[i]<requests[i].demand.Total())total+=scores[i];
         if(total==0)break;
         const unsigned round=remaining;unsigned granted=0;
         for(unsigned i=0;i<requests.size();++i)if(!requests[i].held&&quotas[i]<requests[i].demand.Total()){
-            unsigned grant=std::min(requests[i].demand.Total()-quotas[i],unsigned(round*score(requests[i])/total));
+            unsigned grant=std::min(requests[i].demand.Total()-quotas[i],unsigned(round*scores[i]/total));
             grant=std::min(grant,remaining);quotas[i]+=grant;remaining-=grant;granted+=grant;
         }
         if(!granted)for(unsigned i=0;i<requests.size()&&remaining;++i)if(!requests[i].held&&quotas[i]<requests[i].demand.Total()){++quotas[i];--remaining;}

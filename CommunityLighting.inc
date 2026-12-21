@@ -41,6 +41,14 @@ struct CSFrameLighting {
         replaying=false;
         ready=false;snapshot.strict={};for(auto& view:snapshot.views)view.Reset();
     }
+    void releaseExternal(){
+        clear();
+        engineShadows.depthView.Reset();
+        engineShadows.capturedFrame=~0ull;
+        for(auto& entry:liveStructCache)entry={};
+        liveDepthCache.Reset();liveDepthOk=false;
+        liveAtlasCache.Reset();liveAtlasOk=false;
+    }
     void readStrict(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,NativeConstantSlice& result)const{
         if(!layout)return;
         result.Read(c,ranged,false,layout->strictSlot);
@@ -101,12 +109,71 @@ struct CSFrameLighting {
         }
         return true;
     }
+    struct LiveCache {
+        ComPtr<ID3D11ShaderResourceView> srv;
+        UINT stride{};
+        bool ok=false;
+    };
+    mutable LiveCache liveStructCache[4]{};
+    mutable ComPtr<ID3D11ShaderResourceView> liveDepthCache,liveAtlasCache;
+    mutable bool liveDepthOk=false,liveAtlasOk=false;
+    bool structuredCached(unsigned slotIndex,ID3D11ShaderResourceView* view,UINT stride)const{
+        if(!view)return false;
+        auto& entry=liveStructCache[slotIndex];
+        if(entry.srv.Get()==view&&entry.stride==stride)return entry.ok;
+        ComPtr<ID3D11Buffer> buf;
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+        const bool ok=structured(view,stride,buf,desc);
+        entry.srv=view;entry.stride=stride;entry.ok=ok;
+        return ok;
+    }
     bool live(ID3D11DeviceContext* c,ID3D11DeviceContext1* ranged,Bindings& result)const{
         readStrict(c,ranged,result.strict);
         if(!result.strict.buffer)return false;
-        ComPtr<ID3D11Buffer> buffers[3];
-        D3D11_SHADER_RESOURCE_VIEW_DESC views[3]{};
-        return read(c,ranged,result,buffers,views);
+        result.constants[0].Read(c,ranged,false,layout->sharedSlot);
+        result.constants[1].Read(c,ranged,false,layout->featureSlot);
+        if(!result.constants[0].Contains(layout->sharedRegisters)||!result.constants[1].Contains(layout->featureRegisters))
+            return false;
+        const unsigned indexes[]{tableIndex(),1,2};
+        const UINT strides[]{layout->parameters.layout[1]*16,4,16};
+        for(UINT i=0;i<3;++i){
+            auto& view=result.views[indexes[i]];
+            c->PSGetShaderResources(layout->resourceSlots[i],1,&view);
+            if(!structuredCached(i,view.Get(),strides[i]))return false;
+        }
+        if(layout->shadowStride){
+            const bool open=tableIndex()==3;
+            auto& projections=result.views[open?5:4];
+            auto& depth=result.views[6];
+            auto& atlas=result.views[7];
+            c->PSGetShaderResources(layout->shadowSlots[0],1,&projections);
+            c->PSGetShaderResources(layout->shadowSlots[1],1,&depth);
+            if(open)c->PSGetShaderResources(layout->shadowSlots[2],1,&atlas);
+            if(!structuredCached(3,projections.Get(),layout->shadowStride))projections.Reset();
+            if(depth){
+                if(liveDepthCache.Get()!=depth.Get()){
+                    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};depth->GetDesc(&desc);
+                    liveDepthCache=depth;
+                    liveDepthOk=desc.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2DARRAY&&desc.Texture2DArray.FirstArraySlice==0;
+                }
+                if(!liveDepthOk)depth.Reset();
+            }
+            if(atlas){
+                if(liveAtlasCache.Get()!=atlas.Get()){
+                    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};atlas->GetDesc(&desc);
+                    liveAtlasCache=atlas;
+                    liveAtlasOk=desc.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D;
+                }
+                if(!liveAtlasOk)atlas.Reset();
+            }
+        }
+        if(layout->parameters.layout[2]==2&&(!result.views[4]||!result.views[6])){
+            if(engineShadows.capturedFrame==frame&&engineShadows.depthView){
+                result.views[8]=engineShadows.projectionsView;
+                result.views[9]=engineShadows.depthView;
+            }
+        }
+        return true;
     }
     bool canShareGlassColor()const{
         return layout&&(GlassSceneColor::layout.slot==layout->sharedSlot||GlassSceneColor::layout.slot==layout->featureSlot);
@@ -216,10 +283,12 @@ struct CSFrameLighting {
         inputs.constants[1].Bind(c,ranged,false,featuresSlot);
         auto* buffer=parameters.Get();
         c->PSSetConstantBuffers(layoutSlot,1,&buffer);
-        for(UINT i=0;i<std::size(lightSlots);++i){
-            auto* view=inputs.views[i].Get();
-            c->PSSetShaderResources(lightSlots[i],1,&view);
-        }
+        ID3D11ShaderResourceView* low[]{inputs.views[0].Get(),inputs.views[1].Get(),inputs.views[2].Get()};
+        ID3D11ShaderResourceView* high[]{
+            inputs.views[3].Get(),inputs.views[4].Get(),inputs.views[5].Get(),inputs.views[6].Get(),
+            inputs.views[7].Get(),inputs.views[8].Get(),inputs.views[9].Get()};
+        c->PSSetShaderResources(35,3,low);
+        c->PSSetShaderResources(39,7,high);
     }
 } communityLighting;
 
@@ -227,21 +296,24 @@ struct CSLightingRestore {
     ID3D11DeviceContext* c;
     ComPtr<ID3D11DeviceContext1> extended;
     NativeConstantSlice buffers[std::size(CSFrameLighting::constantSlots)];
-    ComPtr<ID3D11ShaderResourceView> views[std::size(CSFrameLighting::lightSlots)];
+    ID3D11ShaderResourceView* low[3]{};
+    ID3D11ShaderResourceView* high[7]{};
     bool active;
 
-    CSLightingRestore(ID3D11DeviceContext* context,bool enabled):c(context),active(enabled){
+    CSLightingRestore(ID3D11DeviceContext* context,bool enabled,ID3D11DeviceContext1* known=nullptr)
+        :c(context),extended(known),active(enabled){
         if(!active)return;
-        c->QueryInterface(IID_PPV_ARGS(&extended));
+        if(!extended)c->QueryInterface(IID_PPV_ARGS(&extended));
         for(UINT i=0;i<std::size(buffers);++i)buffers[i].Read(c,extended.Get(),false,CSFrameLighting::constantSlots[i]);
-        for(UINT i=0;i<std::size(views);++i)c->PSGetShaderResources(CSFrameLighting::lightSlots[i],1,&views[i]);
+        c->PSGetShaderResources(35,3,low);
+        c->PSGetShaderResources(39,7,high);
     }
     ~CSLightingRestore(){
         if(!active)return;
         for(UINT i=0;i<std::size(buffers);++i)buffers[i].Bind(c,extended.Get(),false,CSFrameLighting::constantSlots[i]);
-        for(UINT i=0;i<std::size(views);++i){
-            auto* view=views[i].Get();
-            c->PSSetShaderResources(CSFrameLighting::lightSlots[i],1,&view);
-        }
+        c->PSSetShaderResources(35,3,low);
+        c->PSSetShaderResources(39,7,high);
+        for(auto* view:low)if(view)view->Release();
+        for(auto* view:high)if(view)view->Release();
     }
 };
